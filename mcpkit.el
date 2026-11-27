@@ -66,6 +66,45 @@
 Returns the name to log for a call, or nil.  Wrapper tools use it to be
 logged as the tool they invoke."))
 
+(cl-defstruct (mcpkit-prompt
+               (:constructor make-mcpkit-prompt)
+               (:conc-name mcpkit-prompt-))
+  "Structure representing an MCP prompt template registered on a service."
+  (name "" :type string :documentation "Prompt name string.")
+  (title nil :type (or null string) :documentation "Optional human-readable title.")
+  (description "" :type string :documentation "Human-readable description of the prompt.")
+  (arguments nil :type list :documentation "List of argument spec plists (:name :description :required).")
+  (handler nil :documentation "Prompt handler function (lambda (args) ...) or async (lambda (args done) ...).")
+  (async nil :type boolean :documentation "Non-nil when handler takes (ARGS DONE) callback.")
+  (service nil :type (or null symbol) :documentation "Symbol naming the owning service.")
+  (source-file nil :type (or null string) :documentation "Path to defining source file.")
+  (source-line nil :type (or null integer) :documentation "Line number where prompt was defined."))
+
+(cl-defstruct (mcpkit-resource
+               (:constructor make-mcpkit-resource)
+               (:conc-name mcpkit-resource-))
+  "Structure representing an MCP resource registered on a service."
+  (uri "" :type string :documentation "Resource URI string.")
+  (name "" :type string :documentation "Resource name string.")
+  (title nil :type (or null string) :documentation "Optional display title.")
+  (description "" :type string :documentation "Human-readable description.")
+  (mime-type "text/plain" :type string :documentation "MIME type string.")
+  (handler nil :documentation "Handler (lambda (uri) ...) returning string or content plist.")
+  (service nil :type (or null symbol) :documentation "Symbol naming the owning service."))
+
+(cl-defstruct (mcpkit-resource-template
+               (:constructor make-mcpkit-resource-template)
+               (:conc-name mcpkit-resource-template-))
+  "Structure representing an MCP URI template registered on a service."
+  (uri-template "" :type string :documentation "RFC 6570 URI template string.")
+  (name "" :type string :documentation "Template name string.")
+  (title nil :type (or null string) :documentation "Optional display title.")
+  (description "" :type string :documentation "Human-readable description.")
+  (mime-type "text/plain" :type string :documentation "Default MIME type string.")
+  (match-fn nil :documentation "Predicate (lambda (uri) ...) returning non-nil when URI matches.")
+  (handler nil :documentation "Handler (lambda (uri) ...) returning content plist or nil.")
+  (service nil :type (or null symbol) :documentation "Symbol naming the owning service."))
+
 (cl-defstruct (mcpkit-service
                (:constructor make-mcpkit-service--raw)
                (:conc-name mcpkit-service-))
@@ -74,6 +113,9 @@ logged as the tool they invoke."))
   (port 8765 :type integer :documentation "TCP port to listen on.")
   (description "" :type string :documentation "Description of the service.")
   (tools (make-hash-table :test #'equal) :documentation "Hash table mapping tool name strings to `mcpkit-tool' structs.")
+  (prompts (make-hash-table :test #'equal) :documentation "Hash table mapping prompt name strings to `mcpkit-prompt' structs.")
+  (resources (make-hash-table :test #'equal) :documentation "Hash table mapping URI strings to `mcpkit-resource' structs.")
+  (resource-templates (make-hash-table :test #'equal) :documentation "Hash table mapping template URI strings to `mcpkit-resource-template' structs.")
   (server nil :documentation "Live `ws-server' struct instance, or nil when inactive.")
   (log-buffer-name nil :type (or null string) :documentation "Name of the log buffer for this service."))
 
@@ -214,6 +256,196 @@ BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
 
 (defconst mcpkit-error-internal-error -32603
   "Internal JSON-RPC error.")
+
+(defconst mcpkit-error-resource-not-found -32002
+  "Requested MCP resource URI was not found.")
+
+;;; Prompt, Resource, and Skill Registration
+
+(defun mcpkit--ensure-service (service-name-or-instance)
+  "Resolve SERVICE-NAME-OR-INSTANCE to a registered `mcpkit-service'."
+  (or (mcpkit-get-service service-name-or-instance)
+      (error "MCP service not found: %S" service-name-or-instance)))
+
+;;;###autoload
+(cl-defun mcpkit-register-prompt (name service &key title (description "")
+                                       arguments handler async)
+  "Register an MCP prompt NAME on SERVICE.
+HANDLER receives ARGS plist (or ARGS and DONE callback when ASYNC is non-nil)
+and returns either a string (wrapped into one user text message) or a plist
+with `:messages' and optional `:description'."
+  (let* ((svc (mcpkit--ensure-service service))
+         (pname (if (symbolp name) (symbol-name name) name))
+         (prompt (make-mcpkit-prompt
+                  :name pname
+                  :title title
+                  :description description
+                  :arguments arguments
+                  :handler handler
+                  :async (not (null async))
+                  :service (mcpkit-service-name svc))))
+    (setf (map-elt (mcpkit-service-prompts svc) pname) prompt)
+    prompt))
+
+;;;###autoload
+(cl-defun mcpkit-register-resource (uri service &key name title (description "")
+                                        (mime-type "text/plain") handler)
+  "Register an MCP resource at URI on SERVICE."
+  (let* ((svc (mcpkit--ensure-service service))
+         (res (make-mcpkit-resource
+               :uri uri
+               :name (or name uri)
+               :title title
+               :description description
+               :mime-type mime-type
+               :handler handler
+               :service (mcpkit-service-name svc))))
+    (setf (map-elt (mcpkit-service-resources svc) uri) res)
+    res))
+
+;;;###autoload
+(cl-defun mcpkit-register-resource-template (uri-template service &key name title
+                                                          (description "")
+                                                          (mime-type "text/plain")
+                                                          match-fn handler)
+  "Register an MCP resource URI-TEMPLATE on SERVICE."
+  (let* ((svc (mcpkit--ensure-service service))
+         (tpl (make-mcpkit-resource-template
+               :uri-template uri-template
+               :name (or name uri-template)
+               :title title
+               :description description
+               :mime-type mime-type
+               :match-fn match-fn
+               :handler handler
+               :service (mcpkit-service-name svc))))
+    (setf (map-elt (mcpkit-service-resource-templates svc) uri-template) tpl)
+    tpl))
+
+(defun mcpkit--parse-skill-frontmatter (file)
+  "Extract (:name STR :description STR) from YAML frontmatter of FILE."
+  (with-temp-buffer
+    (insert-file-contents file nil 0 4096)
+    (goto-char (point-min))
+    (let (name desc)
+      (when (looking-at "^---[ \t]*\n")
+        (forward-line 1)
+        (let ((end (save-excursion
+                     (if (re-search-forward "^---[ \t]*$" nil t)
+                         (match-beginning 0)
+                       (point-max)))))
+          (while (< (point) end)
+            (cond
+             ((looking-at "^name:[ \t]*\\(.+\\)$")
+              (setq name (string-trim (match-string 1))))
+             ((looking-at "^description:[ \t]*\\(.*\\)$")
+              (let ((val (string-trim (match-string 1))))
+                (if (member val '("|" ">" "|-" ">-"))
+                    (let (lines)
+                      (forward-line 1)
+                      (while (and (< (point) end) (looking-at "^[ \t]+\\(.+\\)$"))
+                        (push (string-trim (match-string 1)) lines)
+                        (forward-line 1))
+                      (setq desc (string-join (nreverse lines) " "))
+                      (forward-line -1))
+                  (setq desc val)))))
+            (forward-line 1))))
+      (list :name name :description (or desc "")))))
+
+(defun mcpkit--safe-skill-file-path (skill-dir rel-path)
+  "Resolve REL-PATH under SKILL-DIR, returning canonical path or nil if unsafe.
+Rejects empty paths, absolute paths, `..' segments, null bytes, and symlinks
+that resolve outside SKILL-DIR."
+  (when (and (stringp rel-path)
+             (not (string-empty-p rel-path))
+             (not (string-prefix-p "/" rel-path))
+             (not (string-match-p "\0" rel-path))
+             (not (string-match-p "\\(?:^\\|/\\)\\.\\.$\\|\\(?:^\\|/\\)\\.\\./" rel-path)))
+    (let* ((root (file-name-as-directory (file-truename skill-dir)))
+           (candidate (expand-file-name rel-path root)))
+      (when (and (file-exists-p candidate)
+                 (not (file-directory-p candidate)))
+        (let ((real (file-truename candidate)))
+          (when (string-prefix-p root real)
+            real))))))
+
+(defun mcpkit--mime-type-for-path (path)
+  "Guess a reasonable MIME type for skill file PATH."
+  (pcase (downcase (or (file-name-extension path) ""))
+    ("md" "text/markdown")
+    ("org" "text/org")
+    ("json" "application/json")
+    ("el" "text/x-elisp")
+    ((or "sh" "bash") "text/x-shellscript")
+    (_ "text/plain")))
+
+;;;###autoload
+(cl-defun mcpkit-register-skill-directory (directory service &key (prefix "skill://"))
+  "Scan DIRECTORY for skill subdirectories containing SKILL.md and register them.
+Each valid skill is registered on SERVICE as a resource at
+`<PREFIX><name>/SKILL.md', and a resource template `<PREFIX>{name}/{path}' is
+registered to serve companion files strictly inside each skill root."
+  (let* ((svc (mcpkit--ensure-service service))
+         (base (file-name-as-directory (expand-file-name directory)))
+         (skill-map (make-hash-table :test #'equal))
+         (registered nil))
+    (when (file-directory-p base)
+      (dolist (entry (directory-files base t "\\`[^.]"))
+        (let ((skill-md (expand-file-name "SKILL.md" entry)))
+          (when (and (file-directory-p entry) (file-regular-p skill-md))
+            (let* ((meta (mcpkit--parse-skill-frontmatter skill-md))
+                   (sname (or (plist-get meta :name) (file-name-nondirectory entry)))
+                   (sdesc (plist-get meta :description))
+                   (uri (format "%s%s/SKILL.md" prefix sname))
+                   (dir-true (file-truename entry)))
+              (setf (map-elt skill-map sname) dir-true)
+              (mcpkit-register-resource
+               uri svc
+               :name sname
+               :title (format "Skill: %s" sname)
+               :description sdesc
+               :mime-type "text/markdown"
+               :handler (let ((f (file-truename skill-md)))
+                          (lambda (_u)
+                            (with-temp-buffer
+                              (insert-file-contents f)
+                              (buffer-string)))))
+              (push sname registered))))))
+    (mcpkit-register-resource-template
+     (format "%s{name}/{path}" prefix)
+     svc
+     :name "skills"
+     :title "Agent Skills"
+     :description "Read SKILL.md or companion files from registered agent skills."
+     :mime-type "text/markdown"
+     :match-fn (lambda (uri) (string-prefix-p prefix uri))
+     :handler (lambda (uri)
+                (let* ((rest (substring uri (length prefix)))
+                       (slash (string-search "/" rest)))
+                  (if (not slash)
+                      (list :error mcpkit-error-invalid-params
+                            :message (format "Invalid skill URI: %s" uri))
+                    (let* ((sname (substring rest 0 slash))
+                           (rel (substring rest (1+ slash)))
+                           (sdir (map-elt skill-map sname)))
+                      (cond
+                       ((null sdir)
+                        (list :error mcpkit-error-resource-not-found
+                              :message (format "Unknown skill: %s" sname)))
+                       ((or (string-prefix-p "/" rel)
+                            (string-match-p "\\(?:^\\|/\\)\\.\\.$\\|\\(?:^\\|/\\)\\.\\./" rel))
+                        (list :error mcpkit-error-invalid-params
+                              :message (format "Unsafe skill path: %s" rel)))
+                       (t
+                        (if-let* ((real (mcpkit--safe-skill-file-path sdir rel)))
+                            (list :uri uri
+                                  :mimeType (mcpkit--mime-type-for-path real)
+                                  :text (with-temp-buffer
+                                          (insert-file-contents real)
+                                          (buffer-string)))
+                          (list :error mcpkit-error-resource-not-found
+                                :message (format "Skill resource not found: %s" uri))))))))))
+    (nreverse registered)))
 
 (defun mcpkit--parse-request (json-string)
   "Parse raw JSON-RPC request JSON-STRING into a plist."
@@ -548,13 +780,27 @@ defaults to `mcpkit--active-services'."
 
 ;;; MCP Protocol Handlers
 
-(defun mcpkit--handle-initialize (id &optional _params)
-  "Handle MCP initialize request for ID and return response plist."
-  (mcpkit--make-success-response
-   id
-   (list :protocolVersion "2024-11-05"
-         :capabilities (list :tools (list :listChanged :json-false))
-         :serverInfo (list :name "mcpkit" :version "0.1.0"))))
+(defconst mcpkit--supported-protocol-versions '("2024-11-05" "2025-11-25")
+  "MCP protocol versions supported by mcpkit.")
+
+(defun mcpkit--server-capabilities ()
+  "Return MCP server capabilities plist."
+  (list :tools (list :listChanged :json-false)
+        :prompts (list :listChanged :json-false)
+        :resources (list :subscribe :json-false :listChanged :json-false)))
+
+(defun mcpkit--handle-initialize (id &optional params)
+  "Handle MCP initialize request for ID and PARAMS and return response plist."
+  (let* ((req-ver (and (listp params) (plist-get params :protocolVersion)))
+         (version (if (and (stringp req-ver)
+                           (member req-ver mcpkit--supported-protocol-versions))
+                      req-ver
+                    "2024-11-05")))
+    (mcpkit--make-success-response
+     id
+     (list :protocolVersion version
+           :capabilities (mcpkit--server-capabilities)
+           :serverInfo (list :name "mcpkit" :version "0.1.0")))))
 
 ;; Clients (Claude Code) probe `server/discover' before `initialize'; without
 ;; a handler every connection logs a "Method not found" error.
@@ -563,18 +809,227 @@ defaults to `mcpkit--active-services'."
   "Guidance returned to clients by `server/discover'.")
 
 (defun mcpkit--handle-server-discover (id &optional _params)
-  "Handle MCP server/discover request for ID and return response plist.
-Advertise only the legacy `initialize' protocol version: mcpkit has no
-per-request `_meta' handling, so clients fall back to `initialize'."
+  "Handle MCP server/discover request for ID and return response plist."
   (let ((info (list :name "mcpkit" :version "0.1.0")))
     (mcpkit--make-success-response
      id
      (list :resultType "complete"
-           :supportedVersions (vector "2024-11-05")
-           :capabilities (list :tools (list :listChanged :json-false))
+           :supportedVersions (vconcat mcpkit--supported-protocol-versions)
+           :capabilities (mcpkit--server-capabilities)
            :serverInfo info
            :_meta (list :io.modelcontextprotocol/serverInfo info)
            :instructions mcpkit--server-instructions))))
+
+(defun mcpkit--active-service-instances (active-services)
+  "Extract unique `mcpkit-service' instances from ACTIVE-SERVICES."
+  (let (services)
+    (cond
+     ((mcpkit-service-p active-services)
+      (push active-services services))
+     ((listp active-services)
+      (dolist (item active-services)
+        (let ((svc (cond
+                    ((mcpkit-service-p item) item)
+                    ((consp item) (mcpkit-get-service (car item)))
+                    (t (mcpkit-get-service item)))))
+          (when (and svc (not (memq svc services)))
+            (push svc services))))))
+    (nreverse services)))
+
+(defun mcpkit--collect-prompts (active-services)
+  "Return list of all `mcpkit-prompt' structs registered on ACTIVE-SERVICES."
+  (let (out)
+    (dolist (svc (mcpkit--active-service-instances active-services))
+      (map-do (lambda (_k prompt) (push prompt out))
+              (mcpkit-service-prompts svc)))
+    (nreverse out)))
+
+(defun mcpkit--find-prompt (name active-services)
+  "Find `mcpkit-prompt' named NAME across ACTIVE-SERVICES."
+  (cl-loop for svc in (mcpkit--active-service-instances active-services)
+           for found = (map-elt (mcpkit-service-prompts svc) name)
+           when found return found))
+
+(defun mcpkit--handle-prompts-list (id active-services)
+  "Handle MCP prompts/list request for ID and ACTIVE-SERVICES."
+  (let* ((prompts (mcpkit--collect-prompts active-services))
+         (descriptors
+          (vconcat
+           (mapcar
+            (lambda (p)
+              (let ((entry (list :name (mcpkit-prompt-name p)
+                                 :description (mcpkit-prompt-description p))))
+                (when (mcpkit-prompt-title p)
+                  (setq entry (plist-put entry :title (mcpkit-prompt-title p))))
+                (when (mcpkit-prompt-arguments p)
+                  (setq entry
+                        (plist-put
+                         entry :arguments
+                         (vconcat
+                          (mapcar (lambda (arg)
+                                    (list :name (plist-get arg :name)
+                                          :description (or (plist-get arg :description) "")
+                                          :required (if (plist-get arg :required) t :json-false)))
+                                  (mcpkit-prompt-arguments p))))))
+                entry))
+            prompts))))
+    (mcpkit--make-success-response id (list :prompts descriptors))))
+
+(defun mcpkit--normalize-prompt-result (prompt result)
+  "Normalize handler RESULT for PROMPT into MCP prompts/get result plist."
+  (cond
+   ((stringp result)
+    (list :description (mcpkit-prompt-description prompt)
+          :messages (vector (list :role "user"
+                                  :content (list :type "text" :text result)))))
+   ((and (listp result) (plist-member result :messages))
+    (let ((msgs (plist-get result :messages)))
+      (list :description (or (plist-get result :description)
+                             (mcpkit-prompt-description prompt))
+            :messages (if (vectorp msgs) msgs (vconcat msgs)))))
+   (t
+    (list :description (mcpkit-prompt-description prompt)
+          :messages (vector (list :role "user"
+                                  :content (list :type "text" :text (format "%S" result))))))))
+
+(defun mcpkit--handle-prompts-get (id params active-services done-callback start-time)
+  "Handle MCP prompts/get request for ID, PARAMS, and ACTIVE-SERVICES."
+  (let* ((pname (and (listp params) (plist-get params :name)))
+         (pargs (and (listp params) (plist-get params :arguments)))
+         (prompt (and (stringp pname) (mcpkit--find-prompt pname active-services))))
+    (cond
+     ((not (and (stringp pname) (not (string-empty-p pname))))
+      (let* ((dur (* (- (float-time) start-time) 1000.0))
+             (msg "Missing required parameter: name")
+             (resp (mcpkit--make-error-response id mcpkit-error-invalid-params msg)))
+        (funcall done-callback 'error resp "prompts/get" dur msg)))
+     ((null prompt)
+      (let* ((dur (* (- (float-time) start-time) 1000.0))
+             (msg (format "Prompt not found: %s" pname))
+             (resp (mcpkit--make-error-response id mcpkit-error-invalid-params msg)))
+        (funcall done-callback 'error resp "prompts/get" dur msg)))
+     (t
+      (let ((missing
+             (seq-filter
+              (lambda (arg)
+                (and (plist-get arg :required)
+                     (let ((kw (intern (concat ":" (plist-get arg :name)))))
+                       (not (plist-member pargs kw)))))
+              (mcpkit-prompt-arguments prompt))))
+        (if missing
+            (let* ((dur (* (- (float-time) start-time) 1000.0))
+                   (msg (format "Missing required prompt argument(s): %s"
+                                (mapconcat (lambda (a) (plist-get a :name)) missing ", ")))
+                   (resp (mcpkit--make-error-response id mcpkit-error-invalid-params msg)))
+              (funcall done-callback 'error resp "prompts/get" dur msg))
+          (let ((finish
+                 (lambda (result)
+                   (let* ((dur (* (- (float-time) start-time) 1000.0))
+                          (norm (mcpkit--normalize-prompt-result prompt result))
+                          (resp (mcpkit--make-success-response id norm)))
+                     (funcall done-callback 'success resp "prompts/get" dur nil)))))
+            (condition-case err
+                (if (mcpkit-prompt-async prompt)
+                    (funcall (mcpkit-prompt-handler prompt) pargs finish)
+                  (funcall finish (funcall (mcpkit-prompt-handler prompt) pargs)))
+              (error
+               (let* ((dur (* (- (float-time) start-time) 1000.0))
+                      (msg (format "Prompt handler error: %s" (error-message-string err)))
+                      (resp (mcpkit--make-error-response id mcpkit-error-internal-error msg)))
+                 (funcall done-callback 'error resp "prompts/get" dur msg)))))))))))
+
+(defun mcpkit--collect-resources (active-services)
+  "Return list of all `mcpkit-resource' structs registered on ACTIVE-SERVICES."
+  (let (out)
+    (dolist (svc (mcpkit--active-service-instances active-services))
+      (map-do (lambda (_k res) (push res out))
+              (mcpkit-service-resources svc)))
+    (nreverse out)))
+
+(defun mcpkit--collect-resource-templates (active-services)
+  "Return list of all `mcpkit-resource-template' structs on ACTIVE-SERVICES."
+  (let (out)
+    (dolist (svc (mcpkit--active-service-instances active-services))
+      (map-do (lambda (_k tpl) (push tpl out))
+              (mcpkit-service-resource-templates svc)))
+    (nreverse out)))
+
+(defun mcpkit--handle-resources-list (id active-services)
+  "Handle MCP resources/list request for ID and ACTIVE-SERVICES."
+  (let* ((resources (mcpkit--collect-resources active-services))
+         (descriptors
+          (vconcat
+           (mapcar
+            (lambda (r)
+              (let ((entry (list :uri (mcpkit-resource-uri r)
+                                 :name (mcpkit-resource-name r)
+                                 :description (mcpkit-resource-description r)
+                                 :mimeType (mcpkit-resource-mime-type r))))
+                (when (mcpkit-resource-title r)
+                  (setq entry (plist-put entry :title (mcpkit-resource-title r))))
+                entry))
+            resources))))
+    (mcpkit--make-success-response id (list :resources descriptors))))
+
+(defun mcpkit--handle-resources-templates-list (id active-services)
+  "Handle MCP resources/templates/list request for ID and ACTIVE-SERVICES."
+  (let* ((templates (mcpkit--collect-resource-templates active-services))
+         (descriptors
+          (vconcat
+           (mapcar
+            (lambda (tpl)
+              (let ((entry (list :uriTemplate (mcpkit-resource-template-uri-template tpl)
+                                 :name (mcpkit-resource-template-name tpl)
+                                 :description (mcpkit-resource-template-description tpl)
+                                 :mimeType (mcpkit-resource-template-mime-type tpl))))
+                (when (mcpkit-resource-template-title tpl)
+                  (setq entry (plist-put entry :title (mcpkit-resource-template-title tpl))))
+                entry))
+            templates))))
+    (mcpkit--make-success-response id (list :resourceTemplates descriptors))))
+
+(defun mcpkit--handle-resources-read (id params active-services)
+  "Handle MCP resources/read request for ID, PARAMS, and ACTIVE-SERVICES."
+  (let ((uri (and (listp params) (plist-get params :uri))))
+    (if (not (and (stringp uri) (not (string-empty-p uri))))
+        (mcpkit--make-error-response id mcpkit-error-invalid-params
+                                     "Missing required parameter: uri")
+      (let* ((services (mcpkit--active-service-instances active-services))
+             (exact (cl-loop for svc in services
+                             for found = (map-elt (mcpkit-service-resources svc) uri)
+                             when found return found)))
+        (if exact
+            (let* ((val (funcall (mcpkit-resource-handler exact) uri))
+                   (item (if (stringp val)
+                             (list :uri uri
+                                   :mimeType (mcpkit-resource-mime-type exact)
+                                   :text val)
+                           val)))
+              (mcpkit--make-success-response id (list :contents (vector item))))
+          (let ((matched
+                 (cl-loop for tpl in (mcpkit--collect-resource-templates active-services)
+                          when (and (mcpkit-resource-template-match-fn tpl)
+                                    (funcall (mcpkit-resource-template-match-fn tpl) uri))
+                          return tpl)))
+            (if (not matched)
+                (mcpkit--make-error-response id mcpkit-error-resource-not-found
+                                             (format "Resource not found: %s" uri))
+              (let ((res (funcall (mcpkit-resource-template-handler matched) uri)))
+                (cond
+                 ((and (listp res) (plist-get res :error))
+                  (mcpkit--make-error-response id (plist-get res :error)
+                                               (or (plist-get res :message)
+                                                   "Resource error")))
+                 ((stringp res)
+                  (mcpkit--make-success-response
+                   id (list :contents (vector (list :uri uri
+                                                    :mimeType (mcpkit-resource-template-mime-type matched)
+                                                    :text res)))))
+                 ((listp res)
+                  (mcpkit--make-success-response id (list :contents (vector res))))
+                 (t
+                  (mcpkit--make-error-response id mcpkit-error-resource-not-found
+                                               (format "Resource not found: %s" uri))))))))))))
 
 (defun mcpkit--wire-input-schema (schema)
   "Return SCHEMA suitable for JSON encoding.
@@ -841,6 +1296,26 @@ Invoke DONE-CALLBACK with status, resp, tool-name, dur, msg, req, resp-pl."
               (funcall inner-done 'success resp "tools/list" dur nil)))
            ((equal method "tools/call")
             (mcpkit--handle-tools-call id params active-services inner-done start-time))
+           ((equal method "prompts/list")
+            (let* ((dur (* (- (float-time) start-time) 1000.0))
+                   (resp (mcpkit--handle-prompts-list id active-services)))
+              (funcall inner-done 'success resp "prompts/list" dur nil)))
+           ((equal method "prompts/get")
+            (mcpkit--handle-prompts-get id params active-services inner-done start-time))
+           ((equal method "resources/list")
+            (let* ((dur (* (- (float-time) start-time) 1000.0))
+                   (resp (mcpkit--handle-resources-list id active-services)))
+              (funcall inner-done 'success resp "resources/list" dur nil)))
+           ((equal method "resources/templates/list")
+            (let* ((dur (* (- (float-time) start-time) 1000.0))
+                   (resp (mcpkit--handle-resources-templates-list id active-services)))
+              (funcall inner-done 'success resp "resources/templates/list" dur nil)))
+           ((equal method "resources/read")
+            (let* ((dur (* (- (float-time) start-time) 1000.0))
+                   (resp (mcpkit--handle-resources-read id params active-services))
+                   (err (plist-get resp :error)))
+              (funcall inner-done (if err 'error 'success) resp "resources/read" dur
+                       (and err (plist-get err :message)))))
            (t
             (let* ((dur (* (- (float-time) start-time) 1000.0))
                    (msg (format "Method not found: %s" method))
@@ -957,6 +1432,11 @@ Matches both un-namespaced and namespaced tool names."
                        ((equal op-name "server/discover") #'mcpkit--handle-server-discover)
                        ((equal op-name "tools/list") #'mcpkit--handle-tools-list)
                        ((equal op-name "tools/call") #'mcpkit--handle-tools-call)
+                       ((equal op-name "prompts/list") #'mcpkit--handle-prompts-list)
+                       ((equal op-name "prompts/get") #'mcpkit--handle-prompts-get)
+                       ((equal op-name "resources/list") #'mcpkit--handle-resources-list)
+                       ((equal op-name "resources/templates/list") #'mcpkit--handle-resources-templates-list)
+                       ((equal op-name "resources/read") #'mcpkit--handle-resources-read)
                        ((and op-name (string-prefix-p "notifications/" op-name))
                         #'mcpkit--handle-request-payload)
                        (t #'mcpkit--log)))
@@ -996,7 +1476,10 @@ Emits structured `logx' events categorized by subsystem."
          (tool (and tool-name (mcpkit--find-tool (format "%s" tool-name) mcpkit--active-services)))
          (has-name (and tool-name (not (string-empty-p (format "%s" tool-name))) (not (equal (format "%s" tool-name) "-"))))
          (is-rpc (or (not has-name)
-                     (member tool-name '("initialize" "server/discover" "tools/list"))
+                     (member tool-name '("initialize" "server/discover" "tools/list"
+                                         "prompts/list" "prompts/get"
+                                         "resources/list" "resources/templates/list"
+                                         "resources/read"))
                      (string-prefix-p "notifications/" (format "%s" (or tool-name "")))))
          (is-tool (and has-name (not is-rpc)))
          (tname (if has-name (format "%s" tool-name) "-"))
