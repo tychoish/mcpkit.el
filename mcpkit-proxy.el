@@ -179,6 +179,16 @@ TIMEOUT specifies request timeout in seconds (default 1.0)."
                          headers)))
     (and entry (cdr entry))))
 
+(defun mcpkit-proxy--request-query (headers)
+  "Return the reconstructed query string from HEADERS alist, or nil.
+`web-server' puts each query-string pair into HEADERS as a (STRING . STRING)
+entry, alongside the keyword-keyed method/path and standard headers."
+  (let ((pairs (seq-filter (lambda (h) (and (consp h) (stringp (car h))))
+                           headers)))
+    (and pairs
+         (mapconcat (lambda (kv) (format "%s=%s" (car kv) (cdr kv)))
+                    pairs "&"))))
+
 (defun mcpkit-proxy--target-from-path (path)
   "Return the target-id string parsed from PATH, or nil if unmatched."
   (when (and path (string-match mcpkit-proxy--route-path-rx path))
@@ -207,15 +217,18 @@ could be found."
 
 ;;; Reverse Proxy Transport
 
-(defun mcpkit-proxy--forward-request (port body)
+(defun mcpkit-proxy--forward-request (port body &optional query)
   "Forward BODY as an HTTP POST to localhost:PORT/mcp.
+QUERY, when non-nil, is appended to the target URL as a query string
+so per-request policy flags (e.g. `catalog=full') survive proxying.
 Return a cons (STATUS-CODE . RESPONSE-BODY-STRING).  Signals an error on
 transport failure (connection refused, timeout, etc)."
   (let* ((url-request-method "POST")
          (url-request-extra-headers
           '(("Content-Type" . "application/json; charset=utf-8")))
          (url-request-data (encode-coding-string (or body "") 'utf-8))
-         (target-url (format "http://127.0.0.1:%d/mcp" port))
+         (target-url (format "http://127.0.0.1:%d/mcp%s" port
+                             (if query (concat "?" query) "")))
          (buf (url-retrieve-synchronously target-url t t 10)))
     (unless buf
       (error "No response from backend at %s" target-url))
@@ -304,7 +317,9 @@ produce structured JSON-RPC error responses instead of a crash."
              (mcpkit-proxy--error-body id mcpkit-error-internal-error msg))))
          (t
           (condition-case err
-              (let* ((result (mcpkit-proxy--forward-request port body))
+              (let* ((result (mcpkit-proxy--forward-request
+                              port body
+                              (mcpkit-proxy--request-query headers)))
                      (status (car result))
                      (resp-body (cdr result)))
                 (mcpkit--log 'success target-id 0.0 nil)

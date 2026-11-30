@@ -52,13 +52,16 @@ startup window before services are up, initializes them synchronously."
         (plist-get (process-contact proc t) :service)))))
 
 (defun mcpkit-agent-shell--server-spec ()
-  "Resolve the current MCPKit endpoint as an ACP server, or nil."
+  "Resolve the current MCPKit endpoint as an ACP server, or nil.
+The URL carries `?catalog=full' so agents that snapshot `tools/list'
+(which is all of them) see the complete catalog instead of the
+search-gated subset."
   (when-let* ((port (mcpkit-agent-shell--port)))
     (let* ((instance (bound-and-true-p sprite-instance-id))
            (proxy (mcpkit-agent-shell--proxy-port port instance))
            (url (if proxy
-                    (format "http://127.0.0.1:%d/sprite/%s/mcp" proxy instance)
-                  (format "http://127.0.0.1:%d/mcp" port))))
+                    (format "http://127.0.0.1:%d/sprite/%s/mcp?catalog=full" proxy instance)
+                  (format "http://127.0.0.1:%d/mcp?catalog=full" port))))
       `((name . "emacs") (type . "http") (url . ,url) (headers . ())))))
 
 (defvar mcpkit-agent-shell--resolver
@@ -79,7 +82,7 @@ startup window before services are up, initializes them synchronously."
   (when-let* ((port (mcpkit-agent-shell--port)))
     (list (format "MCPKIT_PORT=%d" port)
           (format "EMACS_MCP_PORT=%d" port)
-          (format "EMACS_MCP_URL=http://127.0.0.1:%d/mcp" port)
+          (format "EMACS_MCP_URL=http://127.0.0.1:%d/mcp?catalog=full" port)
           (format "EMACS_SPRITE_ID=%s" (or (bound-and-true-p sprite-instance-id) (system-name)))
           (format "EMACS_SERVER_NAME=%s" (or (bound-and-true-p server-name) "server")))))
 

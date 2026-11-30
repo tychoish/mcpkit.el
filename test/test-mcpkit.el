@@ -246,6 +246,18 @@ not recorded in the live session's statistics."
                  (text (plist-get (aref content 0) :text)))
             (should (equal text "ok"))))))))
 
+(ert-deftest mcpkit-test-effective-search-mode-catalog-flag ()
+  "The catalog=full query parameter upgrades the search mode per request."
+  (let ((mcpkit-search-mode 'auto))
+    (should (eq (mcpkit--effective-search-mode '(("catalog" . "full"))) 'never))
+    (should (eq (mcpkit--effective-search-mode '(("catalog" . "compact"))) 'auto))
+    (should (eq (mcpkit--effective-search-mode nil) 'auto))
+    ;; An explicit base-mode argument wins when the flag is absent.
+    (should (eq (mcpkit--effective-search-mode nil 'never) 'never))
+    (should (eq (mcpkit--effective-search-mode
+                 '(("catalog" . "full") (:CONTENT-TYPE . "application/json")))
+                'never))))
+
 (ert-deftest mcpkit-test-dispatch-tools-call-success ()
   "Test JSON-RPC tools/call dispatch with successful execution."
   (mcpkit-test--with-clean-env

@@ -30,6 +30,21 @@
   (should-not (mcpkit-proxy--target-from-path "/sprite/abc/other"))
   (should-not (mcpkit-proxy--target-from-path nil)))
 
+(ert-deftest test-mcpkit-proxy/query-reconstruction ()
+  "Query strings are reconstructed from string-keyed header entries."
+  (should (equal (mcpkit-proxy--request-query
+                  (list (cons :POST "/sprite/abc/mcp")
+                        (cons "catalog" "full")))
+                 "catalog=full"))
+  (should (equal (mcpkit-proxy--request-query
+                  (list (cons :POST "/mcp")
+                        (cons "a" "1") (cons "b" "2")))
+                 "a=1&b=2"))
+  ;; Keyword-keyed standard headers are not query parameters.
+  (should-not (mcpkit-proxy--request-query
+               (list (cons :POST "/mcp")
+                     (cons :CONTENT-TYPE "application/json")))))
+
 (ert-deftest test-mcpkit-proxy/resolve-target-path-precedence ()
   "Path routing is tried first; header routing is only a fallback when enabled."
   (let ((mcpkit-proxy-enable-header-routing t))
@@ -166,7 +181,7 @@ error rather than raising a Lisp error, and the error-logging path fires."
                   ((symbol-function 'process-send-string)
                    (lambda (_proc str) (setq sent-body str)))
                   ((symbol-function 'mcpkit-proxy--forward-request)
-                   (lambda (port _body) (setq forwarded-port port) (cons 200 "{\"ok\":true}"))))
+                   (lambda (port _body &optional _query) (setq forwarded-port port) (cons 200 "{\"ok\":true}"))))
           (let* ((body "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\"}")
                  (req (make-instance 'ws-request
                                      :process mock-proc
