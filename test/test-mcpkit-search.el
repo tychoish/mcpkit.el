@@ -330,6 +330,33 @@
         (should (equal (plist-get first-svc :service) "emacs"))
         (should (= (plist-get first-svc :tool_count) 1))))))
 
+(ert-deftest mcpkit-search-test-discover-services-port ()
+  "discover_services reports the active server port, not the configured one."
+  (let* ((svc (make-mcpkit-service--raw :name 'emacs :port 8765))
+         (tools-hash (make-hash-table :test #'equal))
+         (mcpkit--active-services
+          (progn
+            (setf (map-elt tools-hash "echo_tool")
+                  (make-mcpkit-tool :name "echo_tool" :service 'emacs))
+            (setf (mcpkit-service-tools svc) tools-hash)
+            (list svc))))
+    (unwind-protect
+        (progn
+          ;; With a live server, the actual listening port wins.
+          (setq mcpkit--active-server (make-mcpkit-service--raw :name 'fake)
+                mcpkit--active-port 21226)
+          (let* ((res (mcpkit-search-discover-services-handler nil))
+                 (svcs (append (plist-get res :services) nil)))
+            (should (cl-every (lambda (s) (= (plist-get s :port) 21226)) svcs)))
+          ;; Without a server, fall back to the configured port.
+          (setq mcpkit--active-server nil
+                mcpkit--active-port nil)
+          (let* ((res (mcpkit-search-discover-services-handler nil))
+                 (svcs (append (plist-get res :services) nil)))
+            (should (cl-every (lambda (s) (= (plist-get s :port) 8765)) svcs))))
+      (setq mcpkit--active-server nil
+            mcpkit--active-port nil))))
+
 (ert-deftest mcpkit-search-test-gated-tools-list-pinned-tools ()
   "Gated tools/list exposes search_tools, invoke_tool, and discover_services by default."
   (let* ((svc (make-mcpkit-service--raw

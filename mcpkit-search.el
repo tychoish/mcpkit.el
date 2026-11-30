@@ -753,23 +753,27 @@ log the canonical name on ACTIVE-SERVICES."
             (setf (map-elt seen sname) t)
             (push svc services)))))
     (setq services (nreverse services))
-    (let* ((entries (mapcar (lambda (svc)
-                              (list :service (symbol-name (mcpkit-service-name svc))
-                                    :description (or (mcpkit-service-description svc) "")
-                                    :tool_count (hash-table-count (mcpkit-service-tools svc))
-                                    :port (mcpkit-service-port svc)))
-                            services))
-           (text (if entries
-                     (mapconcat (lambda (e)
-                                  (format "- %s (%d tools): %s"
-                                          (plist-get e :service)
-                                          (plist-get e :tool_count)
-                                          (plist-get e :description)))
-                                entries "\n")
-                   "No services currently registered."))
-           (res (list :content (vector (list :type "text" :text text))
-                      :services (vconcat entries))))
-      (if done (funcall done nil res) res))))
+    ;; All active services share one server per session; report the port
+    ;; that server actually listens on, falling back to the service's
+    ;; configured default (only meaningful before the server starts).
+    (let ((active-port (ignore-errors (mcpkit-active-port))))
+      (let* ((entries (mapcar (lambda (svc)
+                                (list :service (symbol-name (mcpkit-service-name svc))
+                                      :description (or (mcpkit-service-description svc) "")
+                                      :tool_count (hash-table-count (mcpkit-service-tools svc))
+                                      :port (or active-port (mcpkit-service-port svc))))
+                              services))
+             (text (if entries
+                       (mapconcat (lambda (e)
+                                    (format "- %s (%d tools): %s"
+                                            (plist-get e :service)
+                                            (plist-get e :tool_count)
+                                            (plist-get e :description)))
+                                  entries "\n")
+                     "No services currently registered."))
+             (res (list :content (vector (list :type "text" :text text))
+                        :services (vconcat entries))))
+          (if done (funcall done nil res) res)))))
 
 (defun mcpkit-search-make-discover-services-tool ()
   "Construct the synthetic `discover_services' `mcpkit-tool' definition."
