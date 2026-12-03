@@ -181,5 +181,58 @@
   (should (fboundp 'gptel-mcp-register-service-tools))
   (should (fboundp 'gptel-mcp-get-tools)))
 
+(ert-deftest test-mcpkit-gptel/compatibility-entry-points ()
+  "Schema conversion and both public entry-point families agree."
+  (skip-unless (featurep 'gptel))
+  (let* ((schema '(:type "object"
+                   :properties (:nested (:type "object"
+                                         :properties (:items (:type "array"
+                                                              :items (:type "integer"))))
+                                :mode (:type "string" :enum ["fast" "safe"]))
+                   :required ["nested"]))
+         (mk-args (mcpkit-gptel--schema-to-args schema))
+         (gm-args (gptel-mcp--schema-to-args schema)))
+    (should (equal mk-args gm-args))
+    (let* ((nested (cl-find "nested" gm-args :key (lambda (a) (plist-get a :name)) :test #'equal))
+           (items (plist-get (plist-get nested :properties) :items))
+           (mode (cl-find "mode" gm-args :key (lambda (a) (plist-get a :name)) :test #'equal)))
+      (should (eq (plist-get nested :type) 'object))
+      (should (eq (plist-get items :type) 'array))
+      (should (eq (plist-get (plist-get items :items) :type) 'integer))
+      (should (eq (plist-get mode :optional) t))
+      (should (equal (plist-get mode :enum) ["fast" "safe"]))))
+  (let ((mcpkit-registry nil)
+        (gptel--known-tools nil)
+        (gptel-tools nil)
+        (gptel-mcp-default-services '(compat_svc)))
+    (mcpkit-define-service 'compat_svc :description "compat service")
+    (mcpkit-register-tool 'compat_tool 'compat_svc
+      :description "Echo x"
+      :input-schema '(:type "object"
+                      :properties (:x (:type "string" :description "val"))
+                      :required ["x"])
+      (plist-get args :x))
+    (let ((created (gptel-mcp-register-service-tools 'compat_svc)))
+      (should (= (length created) 1))
+      (should (equal (gptel-tool-name (car created)) "compat_tool"))
+      (let (res)
+        (funcall (gptel-tool-function (car created))
+                 (lambda (r) (setq res r))
+                 "ok")
+        (should (equal res "ok"))))
+    (with-temp-buffer
+      (gptel-mcp-setup-session (current-buffer))
+      (should (= (length gptel-tools) 1))
+      (gptel-mcp-disable)
+      (should (= (length gptel-tools) 0))
+      (gptel-mcp-enable)
+      (should (= (length gptel-tools) 1)))
+    (unwind-protect
+        (progn
+          (gptel-mcp-mode 1)
+          (should mcpkit-gptel-mode)
+          (should (member #'mcpkit-gptel-setup-session gptel-mode-hook)))
+      (gptel-mcp-mode -1))))
+
 (provide 'test-mcpkit-gptel)
 ;;; test-mcpkit-gptel.el ends here

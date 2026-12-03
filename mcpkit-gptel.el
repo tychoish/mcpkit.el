@@ -282,6 +282,8 @@ buffer-locally with tools for SERVICES (defaulting to
              (buffer-name) (length (and (boundp 'gptel-tools) gptel-tools)))))
 
 ;;;###autoload
+(defvaralias 'gptel-mcp-mode 'mcpkit-gptel-mode)
+;;;###autoload
 (define-minor-mode mcpkit-gptel-mode
   "Global minor mode to automatically inject mcpkit tools into gptel chat sessions.
 When enabled, attaches `mcpkit-gptel-setup-session' to `gptel-mode-hook'."
