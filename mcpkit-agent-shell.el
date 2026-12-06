@@ -30,6 +30,14 @@
   "Optional agent-shell integration."
   :group 'mcpkit)
 
+(defcustom mcpkit-agent-shell-gated-agents '(codex)
+  "Agent-shell `:identifier' symbols that use search-gated `tools/list'.
+Agents in this list receive the plain `/mcp' URL so MCPKit gates the
+catalog via `search_tools' and `invoke_tool'.  Other agents receive
+`?catalog=full' so client-side ToolSearch can index all tools."
+  :type '(repeat symbol)
+  :group 'mcpkit-agent-shell)
+
 (defun mcpkit-agent-shell--port ()
   "Return the current direct port, starting services if needed.
 Reads the active port set when the MCP service starts; if called in the narrow
@@ -51,17 +59,31 @@ startup window before services are up, initializes them synchronously."
       (when (and (processp proc) (process-live-p proc))
         (plist-get (process-contact proc t) :service)))))
 
+(defun mcpkit-agent-shell--agent-identifier (&optional buffer)
+  "Return the agent-shell `:identifier' for BUFFER or current buffer, or nil."
+  (let ((state (if (and buffer (buffer-live-p buffer))
+                   (buffer-local-value 'agent-shell--state buffer)
+                 (bound-and-true-p agent-shell--state))))
+    (map-nested-elt state '(:agent-config :identifier))))
+
+(defun mcpkit-agent-shell--catalog-suffix (&optional buffer)
+  "Return URL query suffix for BUFFER's agent, or empty string when gated."
+  (if (memq (mcpkit-agent-shell--agent-identifier buffer)
+            mcpkit-agent-shell-gated-agents)
+      ""
+    "?catalog=full"))
+
 (defun mcpkit-agent-shell--server-spec ()
   "Resolve the current MCPKit endpoint as an ACP server, or nil.
-The URL carries `?catalog=full' so agents that snapshot `tools/list'
-(which is all of them) see the complete catalog instead of the
-search-gated subset."
+Appends `?catalog=full' unless the buffer's agent `:identifier' is in
+`mcpkit-agent-shell-gated-agents'."
   (when-let* ((port (mcpkit-agent-shell--port)))
     (let* ((instance (bound-and-true-p sprite-instance-id))
            (proxy (mcpkit-agent-shell--proxy-port port instance))
+           (suffix (mcpkit-agent-shell--catalog-suffix))
            (url (if proxy
-                    (format "http://127.0.0.1:%d/sprite/%s/mcp?catalog=full" proxy instance)
-                  (format "http://127.0.0.1:%d/mcp?catalog=full" port))))
+                    (format "http://127.0.0.1:%d/sprite/%s/mcp%s" proxy instance suffix)
+                  (format "http://127.0.0.1:%d/mcp%s" port suffix))))
       `((name . "emacs") (type . "http") (url . ,url) (headers . ())))))
 
 (defvar mcpkit-agent-shell--resolver
@@ -77,12 +99,14 @@ search-gated subset."
            (or (equal entry (lambda () (mcpkit-agent-shell--server-spec)))
                (string-match-p "mcpkit-agent-shell--server-spec" (format "%s" entry))))))
 
-(defun mcpkit-agent-shell--environment ()
-  "Return environment defaults for the current direct endpoint."
+(defun mcpkit-agent-shell--environment (&optional buffer)
+  "Return environment defaults for the current direct endpoint.
+When BUFFER is given, its `agent-shell--state' selects catalog gating."
   (when-let* ((port (mcpkit-agent-shell--port)))
     (list (format "MCPKIT_PORT=%d" port)
           (format "EMACS_MCP_PORT=%d" port)
-          (format "EMACS_MCP_URL=http://127.0.0.1:%d/mcp?catalog=full" port)
+          (format "EMACS_MCP_URL=http://127.0.0.1:%d/mcp%s"
+                  port (mcpkit-agent-shell--catalog-suffix buffer))
           (format "EMACS_SPRITE_ID=%s" (or (bound-and-true-p sprite-instance-id) (system-name)))
           (format "EMACS_SERVER_NAME=%s" (or (bound-and-true-p server-name) "server")))))
 
@@ -118,7 +142,7 @@ ARGS are passed to ORIGINAL.  Agent-specific lists are left untouched."
 (defun mcpkit-agent-shell--inject-environment (original &rest args)
   "Add defaults to ORIGINAL's ARGS without replacing caller entries."
   (let* ((env (plist-get args :environment-variables))
-         (defaults (mcpkit-agent-shell--environment))
+         (defaults (mcpkit-agent-shell--environment (plist-get args :context-buffer)))
          (missing (seq-remove
                    (lambda (entry)
                      (let ((key (concat (car (split-string entry "=")) "=")))

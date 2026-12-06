@@ -254,6 +254,28 @@
       (push (lambda () (error "unrelated resolver error")) agent-shell-mcp-servers)
       (should-error (agent-shell--mcp-servers) :type 'error))))
 
+(ert-deftest mcpkit-agent-shell-test-gated-agents-omit-catalog-full ()
+  "Gated agents such as `codex' receive the plain search-gated URL."
+  (cl-letf (((symbol-function 'mcpkit-agent-shell--port) (lambda () 8765))
+            ((symbol-function 'mcpkit-agent-shell--proxy-port) (lambda (_port _inst) nil)))
+    (with-temp-buffer
+      (setq-local agent-shell--state '((:agent-config . ((:identifier . codex)))))
+      (should (equal (map-elt (mcpkit-agent-shell--server-spec) 'url)
+                     "http://127.0.0.1:8765/mcp"))
+      (should (member "EMACS_MCP_URL=http://127.0.0.1:8765/mcp"
+                      (mcpkit-agent-shell--environment (current-buffer)))))
+    (with-temp-buffer
+      (setq-local agent-shell--state '((:agent-config . ((:identifier . claude-code)))))
+      (should (equal (map-elt (mcpkit-agent-shell--server-spec) 'url)
+                     "http://127.0.0.1:8765/mcp?catalog=full"))
+      (should (member "EMACS_MCP_URL=http://127.0.0.1:8765/mcp?catalog=full"
+                      (mcpkit-agent-shell--environment (current-buffer)))))
+    (let ((mcpkit-agent-shell-gated-agents '(codex omp)))
+      (with-temp-buffer
+        (setq-local agent-shell--state '((:agent-config . ((:identifier . omp)))))
+        (should (equal (map-elt (mcpkit-agent-shell--server-spec) 'url)
+                       "http://127.0.0.1:8765/mcp"))))))
+
 )
 (provide 'test-mcpkit-agent-shell)
 ;;; test-mcpkit-agent-shell.el ends here
