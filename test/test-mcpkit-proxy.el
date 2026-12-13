@@ -9,6 +9,22 @@
 (require 'test-helper nil t)
 (require 'mcpkit)
 (require 'mcpkit-proxy)
+(require 'mcpkit-search)
+
+(ert-deftest test-mcpkit-proxy/catalog-fetch-requests-complete-list ()
+  "Both proxy catalog fetchers request ungated backend catalogs."
+  (let ((mcpkit-proxy--routes (make-hash-table :test #'equal))
+        urls)
+    (mcpkit-proxy-register-route "catalog-test" 9876)
+    (cl-letf (((symbol-function 'url-retrieve-synchronously)
+               (lambda (url &rest _arguments)
+                 (push url urls)
+                 nil)))
+      (mcpkit-proxy-fetch-tools "catalog-test")
+      (mcpkit-search--fetch-proxy-tools "catalog-test" 9876))
+    (should (= (length urls) 2))
+    (dolist (url urls)
+      (should (string-suffix-p "/mcp?catalog=full" url)))))
 
 ;;; Pure Route-Resolution Logic
 

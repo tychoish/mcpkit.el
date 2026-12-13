@@ -241,7 +241,7 @@ signaling an error."
              (body (mcpkit--serialize-response
                     (list :jsonrpc "2.0" :id "search-proxy-probe" :method "tools/list" :params (make-hash-table))))
              (url-request-data (encode-coding-string body 'utf-8))
-             (target-url (format "http://127.0.0.1:%d/mcp" port))
+             (target-url (format "http://127.0.0.1:%d/mcp?catalog=full" port))
              (buf (url-retrieve-synchronously target-url t t 0.5)))
         (when buf
           (unwind-protect
