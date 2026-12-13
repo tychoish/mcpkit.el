@@ -112,6 +112,7 @@ logged as the tool they invoke."))
   (name nil :type symbol :documentation "Symbol naming the service.")
   (port 8765 :type integer :documentation "TCP port to listen on.")
   (description "" :type string :documentation "Description of the service.")
+  (enabled-predicate nil :documentation "Optional predicate for automatic service startup.")
   (tools (make-hash-table :test #'equal) :documentation "Hash table mapping tool name strings to `mcpkit-tool' structs.")
   (prompts (make-hash-table :test #'equal) :documentation "Hash table mapping prompt name strings to `mcpkit-prompt' structs.")
   (resources (make-hash-table :test #'equal) :documentation "Hash table mapping URI strings to `mcpkit-resource' structs.")
@@ -132,12 +133,20 @@ NAME defaults to the service's name symbol."
     (setf (map-elt mcpkit-registry key) service)))
 
 ;;;###autoload
-(cl-defun mcpkit-define-service (name &key (port 8765) (description ""))
-  "Define a new service NAME and register it in `mcpkit-registry'."
+(defun mcpkit-set-service-enabled-predicate (service predicate)
+  "Set SERVICE's automatic startup PREDICATE and return SERVICE."
+  (setf (mcpkit-service-enabled-predicate service) predicate)
+  service)
+
+;;;###autoload
+(cl-defun mcpkit-define-service (name &key (port 8765) (description "") enabled-predicate)
+  "Define service NAME and register it in `mcpkit-registry'.
+ENABLED-PREDICATE, if non-nil, controls whether automatic startup includes it."
   (let ((service (make-mcpkit-service--raw
                   :name name
                   :port port
                   :description description
+                  :enabled-predicate enabled-predicate
                   :log-buffer-name (format " *mcpkit-%s*" name))))
     (mcpkit-register-service service name)
     service))
@@ -1846,10 +1855,10 @@ allocate an unused port from the operating system."
   :group 'mcpkit)
 
 (defcustom mcpkit-service-modules
-  '(mcpkit-emacs mcpkit-editing mcpkit-org denote-mcp denote-workflow
-    agent-shell-queue-mcp builder-mcp hitl-mcp hitl-plan-mcp magit-dash-mcp
-    sprite-mcp-tools orgx-mcp builder-elpaish arch-mcp)
-  "List of MCP service modules to require when loading all services."
+  '(mcpkit-emacs mcpkit-editing mcpkit-org)
+  "List of MCP service modules to require when loading all services.
+External packages can contribute services via `mcpkit-provider-functions'.
+Explicitly configured module lists remain supported."
   :type '(repeat symbol)
   :group 'mcpkit)
 
@@ -1904,9 +1913,14 @@ new port."
     (when (and current-port (not (= current-port target-port)))
       (mcpkit-stop-all-services))
     (dolist (svc-entry (and (boundp 'mcpkit-registry) mcpkit-registry))
-      (let ((svc-name (car svc-entry)))
-        (ignore-errors
-          (mcpkit-start-service svc-name :port target-port :on-collision on-collision))))
+      (let* ((service (cdr svc-entry))
+             (predicate (mcpkit-service-enabled-predicate service)))
+        (condition-case err
+            (when (or (null predicate) (funcall predicate))
+              (mcpkit-start-service service :port target-port :on-collision on-collision))
+          (error (logx-warn :cat 'mcpkit
+                            :msg (format "Skipping service %s: %s"
+                                         (car svc-entry) (error-message-string err)))))))
     (let ((active (mcpkit-active-port)))
       (logx-info :cat 'mcpkit
                  :msg (format "MCPKit active on port %s with %d services"

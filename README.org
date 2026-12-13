@@ -152,6 +152,45 @@ Standard production configuration using ~use-package~:
 
 - ~mcpkit-log-verbose~: When set to ~t~, log the full decoded request and response JSON payloads to the service's log buffer. Default is ~nil~.
 
+** Package-owned service providers
+
+~mcpkit-service-modules~ defaults to the core Emacs modules only.  Other
+packages can contribute services through ~mcpkit-provider-functions~.
+Each function registers its enabled services and returns their service names.
+~mcpkit-init-services~ refreshes providers after starting the core services;
+on an already running listener it refreshes without starting a new listener.
+~mcpkit-refresh-providers~ can also be called explicitly after activating
+a package.  It attaches contributed services to the existing listener, and
+does not open a listener if none is running.  Provider and service errors
+are logged independently so other contributions can continue.
+
+A provider package can put its callback and an autoload cookie in its own
+source file.  For example, assuming ~example-register-service~ registers
+the service and returns without starting a listener:
+
+#+BEGIN_SRC emacs-lisp
+;;;###autoload
+(defun example-mcp-provider ()
+  (example-register-service)
+  '(example))
+
+;;;###autoload (add-hook 'mcpkit-provider-functions #'example-mcp-provider)
+#+END_SRC
+
+Package activation must load the generated autoloads.  Rebuild and activate
+updated provider packages before switching to the core-only defaults; refresh
+~package-quickstart~ when used.  Manually installed packages can load their
+autoloads or add an autoloaded callback to ~mcpkit-provider-functions~
+explicitly.  Existing custom ~mcpkit-service-modules~ lists and explicit
+module loading remain supported; they do not require the provider mechanism.
+Providers own their enablement settings and should return only enabled
+services.  Loading a package does not itself invoke the refresh or start a
+listener; activation hooks may request an explicit refresh when appropriate.
+Services that may already be registered before automatic startup can set an
+~:enabled-predicate~ when defined, or use
+~mcpkit-set-service-enabled-predicate~.  Automatic start-all checks this
+predicate; explicitly starting a service remains an intentional override.
+
 ** Agent-shell integration
 
 The optional =mcpkit-agent-shell= module is available when included in the

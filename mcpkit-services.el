@@ -18,6 +18,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
 (require 'logx)
@@ -58,6 +59,35 @@ so other tools can address this instance by name."
   :group 'mcpkit)
 
 (declare-function mcpkit-proxy-register-route "mcpkit-proxy")
+
+(defvar mcpkit-provider-functions nil
+  "Functions contributing MCP services during provider refresh.
+Each function takes no arguments and returns a list of service names.
+Providers should return only services enabled by their own configuration.")
+
+;;;###autoload
+(defun mcpkit-refresh-providers ()
+  "Register enabled provider services and attach them to the active listener.
+Do not start a listener if none is running.  Report individual provider or
+service failures and continue processing the remaining contributions."
+  (interactive)
+  (let ((port (mcpkit-active-port))
+        services)
+    (dolist (provider mcpkit-provider-functions)
+      (condition-case err
+          (dolist (service (funcall provider))
+            (cl-pushnew service services))
+        (error (logx-warn :cat 'mcpkit-service
+                          :msg (format "Provider %s failed: %s"
+                                       provider (error-message-string err))))))
+    (when port
+      (dolist (service services)
+        (condition-case err
+            (mcpkit-start-service service :port port :on-collision 'namespace)
+          (error (logx-warn :cat 'mcpkit-service
+                            :msg (format "Service %s failed: %s"
+                                         service (error-message-string err)))))))
+    (nreverse services)))
 
 (defun mcpkit-port-available-p (port)
   "Return non-nil if local TCP PORT is available to bind."
@@ -160,24 +190,30 @@ or nil."
 
 ;;;###autoload
 (defun mcpkit-init-services-sync ()
-  "Load `mcpkit-service-modules' and start all services now, unless running."
+  "Load configured modules and start services, then refresh providers."
   (interactive)
   (unless (mcpkit-active-port)
     (seq-do #'mcpkit--require-module mcpkit-service-modules)
     (mcpkit--register-emacs-editing-tools)
-    (mcpkit-start-services-on-instance-port)))
+    (mcpkit-start-services-on-instance-port))
+  (mcpkit-refresh-providers))
+
+(defun mcpkit--finish-service-initialization ()
+  "Start configured services and refresh provider contributions."
+  (mcpkit-start-services-on-instance-port)
+  (mcpkit-refresh-providers))
 
 ;;;###autoload
 (defun mcpkit-init-services ()
-  "Load `mcpkit-service-modules' and start all services, unless running.
+  "Load configured modules, start services and refresh providers.
 Load asynchronously and start afterwards, or do everything synchronously when
 Emacs is `noninteractive'.  See `mcpkit-init-services-sync'."
   (interactive)
   (cond
-   ((mcpkit-active-port) nil)
+   ((mcpkit-active-port) (mcpkit-refresh-providers))
    (noninteractive (mcpkit-init-services-sync))
    (t (mcpkit-load-services-async
-       :on-done #'mcpkit-start-services-on-instance-port))))
+       :on-done #'mcpkit--finish-service-initialization))))
 
 ;;;###autoload
 (defun mcpkit-show-endpoint ()

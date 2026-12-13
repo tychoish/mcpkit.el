@@ -349,10 +349,10 @@ not recorded in the live session's statistics."
             (should-not (= (mcpkit-active-port) 8765)))
         (mcpkit-stop-all-services)))))
 
-(ert-deftest mcpkit-test-service-modules-cover-known-services ()
-  "Every first-party service module is loaded by default."
-  (dolist (m '(orgx-mcp builder-elpaish hitl-plan-mcp denote-workflow arch-mcp))
-    (should (memq m mcpkit-service-modules))))
+(ert-deftest mcpkit-test-service-modules-contain-only-core ()
+  "Default service modules are owned by MCPKit."
+  (should (equal (default-value 'mcpkit-service-modules)
+                 '(mcpkit-emacs mcpkit-editing mcpkit-org))))
 
 (ert-deftest mcpkit-test-server-discover ()
   "server/discover answers with server info instead of method-not-found."
