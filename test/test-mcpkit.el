@@ -351,7 +351,7 @@ not recorded in the live session's statistics."
 
 (ert-deftest mcpkit-test-service-modules-cover-known-services ()
   "Every first-party service module is loaded by default."
-  (dolist (m '(orgx-mcp builder-elpaish hitl-plan-mcp))
+  (dolist (m '(orgx-mcp builder-elpaish hitl-plan-mcp denote-workflow arch-mcp))
     (should (memq m mcpkit-service-modules))))
 
 (ert-deftest mcpkit-test-server-discover ()

@@ -1846,8 +1846,9 @@ allocate an unused port from the operating system."
   :group 'mcpkit)
 
 (defcustom mcpkit-service-modules
-  '(mcpkit-emacs mcpkit-editing mcpkit-org denote-mcp agent-shell-queue-mcp builder-mcp hitl-mcp hitl-plan-mcp magit-dash-mcp sprite-mcp-tools orgx-mcp
-    builder-elpaish)
+  '(mcpkit-emacs mcpkit-editing mcpkit-org denote-mcp denote-workflow
+    agent-shell-queue-mcp builder-mcp hitl-mcp hitl-plan-mcp magit-dash-mcp
+    sprite-mcp-tools orgx-mcp builder-elpaish arch-mcp)
   "List of MCP service modules to require when loading all services."
   :type '(repeat symbol)
   :group 'mcpkit)
