@@ -167,8 +167,9 @@ Alternatively returns NAME-OR-SERVICE if already a SERVICE instance."
 ;;; Tool Registration
 
 (cl-defun mcpkit--register-tool (service-or-name tool-name-sym description input-schema decode encode _async handler-fn
-                                                  &key source-file source-line)
-  "Register tool TOOL-NAME-SYM on SERVICE-OR-NAME with HANDLER-FN."
+                                                  &key source-file source-line aliases)
+  "Register tool TOOL-NAME-SYM on SERVICE-OR-NAME with HANDLER-FN.
+ALIASES is an optional list of old tool names to redirect to this tool."
   (let ((service (mcpkit-get-service service-or-name)))
     (unless service
       (user-error "Service `%s' not found" service-or-name))
@@ -179,6 +180,9 @@ Alternatively returns NAME-OR-SERVICE if already a SERVICE instance."
                        (symbol-name (cadr tool-name-sym)))
                       (t (format "%s" tool-name-sym))))
            (svc-sym (mcpkit-service-name service))
+           (canonical (if svc-sym
+                          (format "%s__%s" svc-sym name-str)
+                        name-str))
            (tool (make-mcpkit-tool
                   :name name-str
                   :description (or description "")
@@ -190,16 +194,22 @@ Alternatively returns NAME-OR-SERVICE if already a SERVICE instance."
                   :source-file source-file
                   :source-line source-line)))
       (setf (map-elt (mcpkit-service-tools service) name-str) tool)
+      (dolist (alias aliases)
+        (mcpkit-register-tool-alias
+         (if (symbolp alias) (symbol-name alias) alias)
+         canonical))
       tool)))
 
 ;;;###autoload
-(cl-defmacro mcpkit-register-tool (name service-or-name &rest rest &key description input-schema decode encode async &allow-other-keys)
+(cl-defmacro mcpkit-register-tool (name service-or-name &rest rest &key description input-schema decode encode async aliases &allow-other-keys)
   "Register a tool NAME on SERVICE-OR-NAME with BODY.
 DESCRIPTION is a human-readable docstring.
 INPUT-SCHEMA is a JSON schema plist.
 DECODE is a function to decode arguments.
 ENCODE is a function to encode results.
 ASYNC if non-nil means BODY handles calling DONE asynchronously.
+ALIASES is an optional list of legacy tool names redirected here via
+`mcpkit-register-tool-alias'.
 BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
   (declare (indent 2) (doc-string 3))
   (let* ((tool-sym (if (and (listp name) (eq (car name) 'quote))
@@ -238,7 +248,8 @@ BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
         ,async
         ,handler
         :source-file ,src-file
-        :source-line ,src-line))))
+        :source-line ,src-line
+        :aliases ,aliases))))
 
 ;;; JSON-RPC 2.0 Codec & Error Constants
 
@@ -581,6 +592,7 @@ name may be given with or without its `<service>__' prefix."
   :type '(alist :key-type string :value-type string)
   :group 'mcpkit)
 
+;;;###autoload
 (defun mcpkit-register-tool-alias (old new)
   "Make tool name OLD resolve to tool name NEW.
 Replaces an existing alias for OLD.  Return the updated

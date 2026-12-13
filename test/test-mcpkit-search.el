@@ -442,7 +442,27 @@
       (should-not (member "emacs_eval" names)))
     (let ((mcpkit--active-services svcs))
       (let ((res (mcpkit-search-query "emacs_eval" :include-proxies nil)))
+        (should (equal (mapcar #'mcpkit-tool-name res) '("emacs__eval")))
         (should-not (seq-some (lambda (tl) (equal (mcpkit-tool-name tl) "emacs_eval")) res))))))
+
+(ert-deftest mcpkit-search-test-cross-service-redirect-and-macro-aliases ()
+  "Tools registered with `:aliases' redirect cross-service and appear in search."
+  (let ((mcpkit-tool-aliases nil)
+        (mcpkit--services (make-hash-table :test #'eq)))
+    (let* ((arch-svc (mcpkit-define-service 'arch :description "Arch tools"))
+           (svcs (list (cons arch-svc 'namespace))))
+      (mcpkit-register-tool 'arch_elpa_upgrade arch-svc
+        :description "Upgrade ELPA packages"
+        :aliases '("elpaish_upgrade")
+        (ignore args)
+        (list :status "ok"))
+      (should (equal (mcpkit-resolve-tool-name "elpaish_upgrade" svcs)
+                     "arch__arch_elpa_upgrade"))
+      (should (equal (mcpkit-resolve-tool-name "elpaish__elpaish_upgrade" svcs)
+                     "arch__arch_elpa_upgrade"))
+      (let ((res (mcpkit-search-query "elpaish_upgrade" :include-proxies nil :active-services svcs)))
+        (should (equal (mapcar #'mcpkit-tool-name res)
+                       '("arch__arch_elpa_upgrade")))))))
 
 (ert-deftest mcpkit-search-test-invoke-tool-resolves-names ()
   "invoke_tool and tools/call accept unprefixed and aliased names."

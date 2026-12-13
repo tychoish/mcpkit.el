@@ -113,6 +113,25 @@ Nil or the empty string omits the hint."
       (format "\n\n[Available in processes: %s]"
               (string-join instances ", ")))))
 
+(defun mcpkit-search--tool-aliases (tool &optional service-name)
+  "Return alias names in `mcpkit-tool-aliases' that point to TOOL."
+  (let* ((name (mcpkit-tool-name tool))
+         (svc (or service-name (mcpkit-tool-service tool)))
+         (qualified (when (and svc (not (string-match-p "__" name)))
+                      (format "%s__%s" svc name)))
+         (bare (if (string-match "\\`[^_][^ ]*?__\\(.+\\)\\'" name)
+                   (match-string 1 name)
+                 name))
+         aliases)
+    (dolist (entry (bound-and-true-p mcpkit-tool-aliases))
+      (let ((old (car entry))
+            (target (cdr entry)))
+        (when (or (equal target name)
+                  (and qualified (equal target qualified))
+                  (equal target bare))
+          (push old aliases))))
+    (nreverse aliases)))
+
 (defun mcpkit-search--tool-candidate-string (tool &optional service-name instances)
   "Format a searchable candidate string for TOOL.
 SERVICE-NAME overrides the tool's owning service if provided.
@@ -121,11 +140,13 @@ INSTANCES is an optional list of process identifiers."
          (svc (or service-name (mcpkit-tool-service tool) "core"))
          (desc (or (mcpkit-tool-description tool) ""))
          (params (mcpkit-search--tool-parameter-names tool))
+         (aliases (mcpkit-search--tool-aliases tool service-name))
          (param-str (if params (format " (params: %s)" (string-join params " ")) ""))
+         (alias-str (if aliases (format " [aliases: %s]" (string-join aliases " ")) ""))
          (inst-str (if (and instances (> (length instances) 1))
                        (format " [instances: %s]" (string-join instances " "))
                      "")))
-    (format "%s [%s]: %s%s%s" name svc desc param-str inst-str)))
+    (format "%s [%s]: %s%s%s%s" name svc desc param-str alias-str inst-str)))
 
 ;;; Filtering & Ranking
 
@@ -173,6 +194,10 @@ Higher score indicates greater relevance."
       (when (> (length tokens) 1)
         (let ((name-matches (seq-count (lambda (tok) (string-match-p (regexp-quote tok) name)) tokens)))
           (setq score (+ score (* name-matches 100))))))
+    ;; Match in aliases
+    (when (seq-some (lambda (a) (string-match-p (regexp-quote q) (downcase a)))
+                    (mcpkit-search--tool-aliases tool))
+      (setq score (+ score 400)))
     ;; Match in description
     (when (string-match-p (regexp-quote q) desc)
       (setq score (+ score 100)))
