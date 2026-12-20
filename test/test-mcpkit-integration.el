@@ -692,6 +692,69 @@
     (should (equal (nth 2 result) "initialize"))
     (should (string-match-p "Internal error handling initialize.*Boom" (nth 4 result)))))
 
+(ert-deftest mcpkit-test-http-async-tool-keeps-connection-and-yields ()
+  "An async tool yielding to the event loop replies over HTTP without blocking."
+  (require 'url)
+  (let ((mcpkit-registry nil)
+        (mcpkit--active-services nil)
+        (mcpkit--active-server nil)
+        (mcpkit--active-port nil)
+        (logs-buf (get-buffer-create "*mcpkit-logs*")))
+    (with-current-buffer logs-buf (erase-buffer))
+    (mcpkit-define-service 'async-http-svc :port 0 :description "Async HTTP test")
+    (mcpkit-register-tool 'delayed 'async-http-svc
+      :description "Reply after a short timer"
+      :async t
+      (run-at-time 0.2 nil (lambda () (funcall done nil "delayed-ok"))))
+    (mcpkit-register-tool 'ping 'async-http-svc
+      :description "Immediate ping"
+      "pong")
+    (unwind-protect
+        (progn
+          (mcpkit-start-service 'async-http-svc :port t)
+          (let* ((port (mcpkit-active-port))
+                 (url (format "http://127.0.0.1:%d/mcp" port))
+                 (slow-body nil)
+                 (ping-body nil)
+                 (ping-while-pending nil))
+            (let ((url-request-method "POST")
+                  (url-request-extra-headers '(("Content-Type" . "application/json")))
+                  (url-request-data
+                   "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"async-http-svc__delayed\",\"arguments\":{}}}"))
+              (url-retrieve url
+                            (lambda (status)
+                              (unwind-protect
+                                  (unless (plist-get status :error)
+                                    (goto-char (point-min))
+                                    (when (re-search-forward "\r?\n\r?\n" nil t)
+                                      (setq slow-body (buffer-substring-no-properties (point) (point-max)))))
+                                (kill-buffer (current-buffer))))
+                            nil t t))
+            (accept-process-output nil 0.05)
+            (setq ping-while-pending (null slow-body))
+            (let* ((url-request-method "POST")
+                   (url-request-extra-headers '(("Content-Type" . "application/json")))
+                   (url-request-data
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"async-http-svc__ping\",\"arguments\":{}}}")
+                   (buf (url-retrieve-synchronously url t t 2)))
+              (unwind-protect
+                  (when buf
+                    (with-current-buffer buf
+                      (goto-char (point-min))
+                      (when (re-search-forward "\r?\n\r?\n" nil t)
+                        (setq ping-body (buffer-substring-no-properties (point) (point-max))))))
+                (when buf (kill-buffer buf))))
+            (let ((deadline (+ (float-time) 5)))
+              (while (and (null slow-body) (< (float-time) deadline))
+                (accept-process-output nil 0.05)))
+            (should ping-while-pending)
+            (should (stringp ping-body))
+            (should (string-match-p "\"pong\"" ping-body))
+            (should (stringp slow-body))
+            (should (string-match-p "\"delayed-ok\"" slow-body))
+            (should-not (ws-requests mcpkit--active-server))))
+      (mcpkit-stop-all-services))))
+
 (provide 'mcpkit-test)
 ;;; mcpkit-test.el ends here
 

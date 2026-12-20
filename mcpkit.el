@@ -225,7 +225,8 @@ BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
                        (cadr name)
                      name))
          (src-file (or (macroexp-file-name)
-                       byte-compile-current-file
+                       (and (boundp 'byte-compile-current-file)
+                            byte-compile-current-file)
                        load-file-name
                        (and (boundp 'buffer-file-name) buffer-file-name)))
          (src-line (when (fboundp 'line-number-at-pos)
@@ -1578,6 +1579,20 @@ the complete catalog per endpoint URL.  Any other value is ignored."
       'never
     (or base-mode mcpkit-search-mode)))
 
+(defun mcpkit--finish-http-connection (proc)
+  "Close PROC and remove its request from its owning `ws-server'."
+  (when (processp proc)
+    (when-let* ((ender (plist-get (process-plist proc) :ender))
+                ((process-live-p proc)))
+      (ignore-errors (process-send-string proc ender)))
+    (when-let* ((server (plist-get (process-plist proc) :server))
+                ((eieio-object-p server))
+                ((object-of-class-p server 'ws-server)))
+      (setf (ws-requests server)
+            (seq-remove (lambda (req) (eql proc (ws-process req)))
+                        (ws-requests server))))
+    (ignore-errors (delete-process proc))))
+
 (defun mcpkit--handle-request (request)
   "HTTP request handler called by `web-server' for REQUEST."
   (let ((proc (oref request process))
@@ -1591,35 +1606,44 @@ the complete catalog per endpoint URL.  Any other value is ignored."
                               '("Allow" . "POST")
                               '("Connection" . "close")
                               (cons "Content-Length" "0")))
-      (let ((mcpkit-search-mode (mcpkit--effective-search-mode headers)))
+      (let ((mcpkit-search-mode (mcpkit--effective-search-mode headers))
+            (responded nil)
+            (kept-alive nil))
         (mcpkit--handle-request-payload
          body
          mcpkit--active-services
          (lambda (status response-payload tool-name duration-ms err-msg &optional req-payload resp-payload)
-	   (condition-case send-err
-               (if (eq status 'notification)
-		   (progn
+           (unwind-protect
+               (condition-case send-err
+                   (let ((json-str (unless (eq status 'notification)
+                                     (if (stringp response-payload)
+                                         response-payload
+                                       (mcpkit--serialize-response response-payload)))))
                      (when (and (processp proc) (process-live-p proc))
-                       (ws-response-header proc 202
-					   '("Connection" . "close")
-					   (cons "Content-Length" "0")))
-                     (mcpkit--log status tool-name duration-ms err-msg (or req-payload body) ""))
-                 (let* ((json-str (if (stringp response-payload)
-                                      response-payload
-                                    (mcpkit--serialize-response response-payload)))
-                        (bytes (string-bytes json-str)))
-		   (when (and (processp proc) (process-live-p proc))
-                     (ws-response-header proc 200
-                                         '("Content-Type" . "application/json; charset=utf-8")
-                                         '("Connection" . "close")
-                                         (cons "Content-Length" (number-to-string bytes)))
-                     (process-send-string proc json-str))
-		   (mcpkit--log status tool-name duration-ms err-msg (or req-payload body) (or resp-payload json-str))))
-             (error
-              (ignore-errors
-                (mcpkit--log 'error tool-name duration-ms
-                             (format "Client send error: %s" (error-message-string send-err))
-                             (or req-payload body) nil))))))))))
+                       (if (eq status 'notification)
+                           (ws-response-header proc 202
+                                               '("Connection" . "close")
+                                               (cons "Content-Length" "0"))
+                         (ws-response-header proc 200
+                                             '("Content-Type" . "application/json; charset=utf-8")
+                                             '("Connection" . "close")
+                                             (cons "Content-Length"
+                                                   (number-to-string (string-bytes json-str))))
+                         (process-send-string proc json-str)))
+                     (mcpkit--log status tool-name duration-ms err-msg
+                                  (or req-payload body)
+                                  (if (eq status 'notification) "" (or resp-payload json-str))))
+                 (error
+                  (ignore-errors
+                    (mcpkit--log 'error tool-name duration-ms
+                                 (format "Client send error: %s" (error-message-string send-err))
+                                 (or req-payload body) nil))))
+             (setq responded t)
+             (when kept-alive
+               (mcpkit--finish-http-connection proc)))))
+        (unless responded
+          (setq kept-alive t)
+          :keep-alive)))))
 
 ;;;###autoload
 (cl-defun mcpkit-start-service (name-or-service &key (on-collision 'namespace) port)
