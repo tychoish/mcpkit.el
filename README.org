@@ -50,6 +50,7 @@ Key capabilities:
   - [[#mcpkit-service-list-stop-at-point][mcpkit-service-list-stop-at-point]]
   - [[#mcpkit-register-ask-tools][mcpkit-register-ask-tools]]
   - [[#mcpkit-log-verbose][mcpkit-log-verbose]]
+- [[#task-augmented-calls][Task-Augmented Tool Calls]]
 - [[#related-packages][Related Packages]]
 - [[#license][License]]
 
@@ -509,6 +510,57 @@ When an MCP service hosts dozens of tools, listing the entire tool catalog in ev
 - *Usage Pinning*: With ~mcpkit-search-pinned-by-usage~ (default t) the most used tools are pinned too: up to ~mcpkit-search-pinned-usage-limit~ (8) tools with at least ~mcpkit-search-pinned-usage-min-calls~ (5) raw calls, ranked by decayed score (ties by name), skipping ~mcpkit-search-pinned-usage-exclude~ (the gateway tools, ~eval~ / ~emacs__eval~) and ~mcpkit-stats-hidden-tools~. With no recorded usage nothing extra is pinned. The effective pinned set is static pins, plus pinned services, plus usage pins. The usage set is a *snapshot* taken at the first ~tools/list~ after the services start and is not recomputed per request, because a changing tool list invalidates client prompt caches. It is dropped when a service starts or stops; ~M-x mcpkit-search-refresh-usage-pins~ recomputes it (and the catalog) on demand, otherwise it refreshes on daemon or service restart.
 - *Namespace Discovery*: The always-pinned ~search_tools~ description carries a compact catalog from the active services (computed from the same snapshot): one line per service, ~- <service> (<N> tools): <description>; popular: <top 3 tools by score>~. ~popular~ is omitted without usage data; the catalog is capped at about 1500 characters (popular lists are dropped first, then descriptions truncated). ~search_tools~ with ~service~ and an empty ~query~ lists every tool in that service (when ~limit~ is not given). Disable with ~mcpkit-search-catalog-in-description~ (default t).
 - *Compact Output*: ~search_tools~ renders parameters in the text as ~name (type, required)~ and omits the structured ~:tools~ copy unless ~mcpkit-search-structured-tools~ is non-nil. With no match it appends ~mcpkit-search-no-match-hint~ (by default pointing at ~emacs__eval~ as a last resort).
+
+* Task-Augmented Tool Calls
+:PROPERTIES:
+:CUSTOM_ID: task-augmented-calls
+:END:
+
+=mcpkit-tasks= adds opt-in support for asynchronous, handle-based tool execution
+following the MCP =2026-07-28= =io.modelcontextprotocol/tasks= extension:
+
+- *Opt-in Feature Gate*: Controlled by ~mcpkit-enable-tasks~ (default ~nil~).
+  When ~nil~, MCPKit does not advertise =2026-07-28= or the tasks extension,
+  =tasks/get= and =tasks/cancel= return =-32601=, and all calls keep their
+  existing synchronous-request HTTP behavior.
+- *Per-Tool Opt-In*: Tools opt in with ~:task-support 'optional~ or a predicate
+  function ~(lambda (decoded-args) ...)~ on ~mcpkit-register-tool~.  All other
+  tools stay synchronous even when tasks are enabled.  Inside a tool handler,
+  ~(mcpkit-on-cancel FN)~ registers a cleanup callback (no-op outside task
+  execution) invoked when =tasks/cancel=, TTL expiry, or session teardown runs.
+- *Session Requirements & Isolation*: ~initialize~ returns an unguessable
+  =Mcp-Session-Id= response header and binds tasks to that session.  =DELETE
+  /mcp= tears down the session and cancels its active tasks.  Cross-session,
+  expired, or missing task lookups return identical =-32602= errors without
+  leaking existence.  Localhost callers omitting =Mcp-Session-Id= continue
+  running non-task calls normally; task creation and =tasks/*= reject
+  headerless callers unless ~mcpkit-task-allow-stateless-localhost~ is non-nil.
+- *Protocol & Client Compatibility*:
+  - Targets MCP =2026-07-28= (=io.modelcontextprotocol/tasks=): returns
+    =CreateTaskResult= (~resultType: "task"~) only when the caller declares
+    =io.modelcontextprotocol/tasks= in per-request
+    ~_meta["io.modelcontextprotocol/clientCapabilities"].extensions~ (or
+    ~initialize~ capabilities when per-request capabilities are omitted).
+  - =tasks/get= returns ~TaskAckResult~ (~resultType: "complete"~) with inline
+    ~result~ / ~error~ on completion; passing ~:wait t~ / ~:waitMs~ uses
+    HTTP ~:keep-alive~ with bounded ~mcpkit-task-wait-timeout~ (default 30s).
+  - Observed client behavior: *Claude Code 2.1.353* dropped =2025-11-25=
+    tasks and targets =2026-07-28= (=io.modelcontextprotocol/tasks=), but
+    omits the extension on standard =tools/call= requests unless its own
+    task-aware path triggers (and skips =Mcp-Session-Id= on =server/discover=);
+    *Codex 0.169.0* (=rmcp=) supports =2026-07-28= tasks and echoes
+    =Mcp-Session-Id= + =DELETE /mcp=, while negotiating =2025-06-18= over HTTP
+    by default; *Antigravity 1.6.1*, *agent-shell*, and *mcp.el* do not yet
+    send =tasks/*=.
+- *Bounds & Limitations*:
+  - Task state is strictly process-local and in-memory; Emacs daemon restarts
+    discard active and retained tasks.
+  - Bounded by ~mcpkit-task-max-per-session~ (16), ~mcpkit-task-max-total~ (64),
+    ~mcpkit-task-default-ttl~ (300s), ~mcpkit-task-max-ttl~ (1800s), and
+    ~mcpkit-task-max-result-bytes~ (1 MiB).
+  - ~invoke_tool~ propagates task creation for local opted-in tools when search
+    gating is active; proxy routes (=mcpkit-proxy.el=) remain excluded from
+    task advertisement until async session-forwarding transport is implemented.
 
 * Usage Statistics and Telemetry
 :PROPERTIES:

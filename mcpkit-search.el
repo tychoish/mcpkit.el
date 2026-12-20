@@ -34,6 +34,8 @@
 
 (defvar orderless-matching-styles)
 (defvar mcpkit-stats-hidden-tools)
+(defvar mcpkit--current-request-params)
+(defvar mcpkit--suppress-tasks-p)
 (declare-function mcpkit-stats-usage-entries "mcpkit-stats")
 
 (declare-function mcpkit-proxy-list-routes "mcpkit-proxy")
@@ -641,7 +643,8 @@ When TARGET-ID is non-nil, only consider tools from that proxy target."
 (defun mcpkit-search--call-proxy-tool (tool args)
   "Call proxy TOOL with ARGS via its backend route.
 Return the content list of the result, or signal an error."
-  (let* ((svc (format "%s" (mcpkit-tool-service tool)))
+  (let* ((mcpkit--suppress-tasks-p t)
+         (svc (format "%s" (mcpkit-tool-service tool)))
          (target-id (substring svc (length "proxy:")))
          (route (seq-find (lambda (r) (equal (format "%s" (plist-get r :target_id)) target-id))
                           (mcpkit-proxy-list-routes)))
@@ -700,16 +703,24 @@ required parameters; otherwise return (or pass to DONE) the tool's content."
                               (string-join (mcpkit-search--ambiguous-candidates name) ", "))
                nil))
      ((and (null target-id) (mcpkit-search--local-tool-p name))
-      (mcpkit--handle-tools-call
-       "invoke-tool" (list :name name :arguments arguments) mcpkit--active-services
-       (lambda (status resp &rest _)
-         (cond
-          ((plist-get resp :error)
-           (funcall finish (plist-get (plist-get resp :error) :message) nil))
-          ((eq status 'success)
-           (funcall finish nil (append (plist-get (plist-get resp :result) :content) nil)))
-          (t
-           (funcall finish (format "Tool call failed: %s" name) nil))))))
+      (let ((call-params (list :name name :arguments arguments)))
+        (when-let* ((meta (and (boundp 'mcpkit--current-request-params)
+                               (listp mcpkit--current-request-params)
+                               (plist-get mcpkit--current-request-params :_meta))))
+          (setq call-params (plist-put call-params :_meta meta)))
+        (mcpkit--handle-tools-call
+         "invoke-tool" call-params mcpkit--active-services
+         (lambda (status resp &rest _)
+           (cond
+            ((plist-get resp :error)
+             (funcall finish (plist-get (plist-get resp :error) :message) nil))
+            ((eq status 'success)
+             (let ((res (plist-get resp :result)))
+               (if (equal (plist-get res :resultType) "task")
+                   (funcall finish nil res)
+                 (funcall finish nil (append (plist-get res :content) nil)))))
+            (t
+             (funcall finish (format "Tool call failed: %s" name) nil)))))))
      ((and (fboundp 'mcpkit-proxy-list-routes)
            (mcpkit-search--find-proxy-tool name target-id))
       (condition-case err

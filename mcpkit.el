@@ -25,6 +25,7 @@
 (require 'seq)
 (require 'logx)
 (require 'web-server)
+(require 'mcpkit-tasks)
 
 (defvar mcpkit--active-services)
 
@@ -64,7 +65,9 @@
   (log-name nil :type (or null function)
             :documentation "Optional (lambda (args active-services)).
 Returns the name to log for a call, or nil.  Wrapper tools use it to be
-logged as the tool they invoke."))
+logged as the tool they invoke.")
+  (task-support nil :type (or null symbol function)
+                :documentation "Task policy: nil/forbidden, optional, or fn."))
 
 (cl-defstruct (mcpkit-prompt
                (:constructor make-mcpkit-prompt)
@@ -176,9 +179,14 @@ Alternatively returns NAME-OR-SERVICE if already a SERVICE instance."
 ;;; Tool Registration
 
 (cl-defun mcpkit--register-tool (service-or-name tool-name-sym description input-schema decode encode _async handler-fn
-                                                  &key source-file source-line aliases)
+                                                  &key source-file source-line aliases task-support)
   "Register tool TOOL-NAME-SYM on SERVICE-OR-NAME with HANDLER-FN.
-ALIASES is an optional list of old tool names to redirect to this tool."
+ALIASES is an optional list of old tool names to redirect to this tool.
+TASK-SUPPORT controls task augmentation (nil, \\='forbidden, \\='optional,
+or a predicate function)."
+  (unless (or (memq task-support '(nil forbidden optional))
+              (functionp task-support))
+    (user-error "Invalid :task-support %S" task-support))
   (let ((service (mcpkit-get-service service-or-name)))
     (unless service
       (user-error "Service `%s' not found" service-or-name))
@@ -201,7 +209,8 @@ ALIASES is an optional list of old tool names to redirect to this tool."
                   :handler handler-fn
                   :service svc-sym
                   :source-file source-file
-                  :source-line source-line)))
+                  :source-line source-line
+                  :task-support task-support)))
       (setf (map-elt (mcpkit-service-tools service) name-str) tool)
       (dolist (alias aliases)
         (mcpkit-register-tool-alias
@@ -210,7 +219,7 @@ ALIASES is an optional list of old tool names to redirect to this tool."
       tool)))
 
 ;;;###autoload
-(cl-defmacro mcpkit-register-tool (name service-or-name &rest rest &key description input-schema decode encode async aliases &allow-other-keys)
+(cl-defmacro mcpkit-register-tool (name service-or-name &rest rest &key description input-schema decode encode async aliases task-support &allow-other-keys)
   "Register a tool NAME on SERVICE-OR-NAME with BODY.
 DESCRIPTION is a human-readable docstring.
 INPUT-SCHEMA is a JSON schema plist.
@@ -219,6 +228,8 @@ ENCODE is a function to encode results.
 ASYNC if non-nil means BODY handles calling DONE asynchronously.
 ALIASES is an optional list of legacy tool names redirected here via
 `mcpkit-register-tool-alias'.
+TASK-SUPPORT controls task augmentation (nil, \\='forbidden, \\='optional,
+or a predicate of decoded ARGS).
 BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
   (declare (indent 2) (doc-string 3))
   (let* ((tool-sym (if (and (listp name) (eq (car name) 'quote))
@@ -259,7 +270,8 @@ BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
         ,handler
         :source-file ,src-file
         :source-line ,src-line
-        :aliases ,aliases))))
+        :aliases ,aliases
+        :task-support ,task-support))))
 
 ;;; JSON-RPC 2.0 Codec & Error Constants
 
@@ -491,7 +503,7 @@ registered to serve companion files strictly inside each skill root."
 
 (defun mcpkit--upgrade-tool-struct (tool &optional service-name)
   "Ensure TOOL has all slots of current `mcpkit-tool' definition."
-  (if (and (mcpkit-tool-p tool) (< (length tool) 10))
+  (if (and (mcpkit-tool-p tool) (< (length tool) 12))
       (make-mcpkit-tool
        :name (aref tool 1)
        :description (aref tool 2)
@@ -501,7 +513,9 @@ registered to serve companion files strictly inside each skill root."
        :encode (aref tool 6)
        :service (or service-name (and (>= (length tool) 8) (aref tool 7)))
        :source-file (and (>= (length tool) 9) (aref tool 8))
-       :source-line (and (>= (length tool) 10) (aref tool 9)))
+       :source-line (and (>= (length tool) 10) (aref tool 9))
+       :log-name (and (>= (length tool) 11) (aref tool 10))
+       :task-support (and (>= (length tool) 12) (aref tool 11)))
     tool))
 
 (defun mcpkit--service-tools-normalized (svc policy)
@@ -800,28 +814,188 @@ defaults to `mcpkit--active-services'."
            ((equal tname "discover_services")
             (mcpkit-search-make-discover-services-tool)))))))
 
+;;; Sessions & Task Negotiation
+
+(defcustom mcpkit-enable-tasks nil
+  "When non-nil, advertise and dispatch `io.modelcontextprotocol/tasks'.
+Disabled by default until protocol traces and session isolation pass."
+  :type 'boolean
+  :group 'mcpkit)
+
+(defcustom mcpkit-task-allow-stateless-localhost nil
+  "When non-nil, bind task callers omitting `Mcp-Session-Id' to localhost.
+Disabled by default so task creation and `tasks/*' require a session."
+  :type 'boolean
+  :group 'mcpkit)
+
+(defcustom mcpkit-session-max-count 128
+  "Maximum number of concurrent in-memory MCP HTTP sessions."
+  :type 'integer
+  :group 'mcpkit)
+
+(defcustom mcpkit-session-idle-ttl 3600
+  "Idle session expiration time in seconds."
+  :type 'integer
+  :group 'mcpkit)
+
+(cl-defstruct (mcpkit-session
+               (:constructor make-mcpkit-session--raw)
+               (:conc-name mcpkit-session-))
+  "In-memory record for an initialized MCP HTTP session."
+  (id "" :type string :documentation "Session identifier.")
+  (protocol-version "2024-11-05" :type string
+                    :documentation "Negotiated MCP protocol version.")
+  (client-tasks-p nil :type boolean
+                  :documentation "Non-nil when client supports tasks.")
+  (created-at 0.0 :type number :documentation "Creation epoch time.")
+  (last-seen 0.0 :type number :documentation "Last activity epoch time."))
+
+(defvar mcpkit--sessions (make-hash-table :test #'equal)
+  "Map from session ID string to `mcpkit-session' struct.")
+
+(defvar mcpkit--current-session nil
+  "Active `mcpkit-session' for the request being dispatched, or nil.")
+
+(defvar mcpkit--invalid-session-header-p nil
+  "Non-nil when the request carried an unknown `Mcp-Session-Id'.")
+
+(defvar mcpkit--issued-session-cell nil
+  "One-element cons cell receiving a newly minted session ID.")
+
+(defvar mcpkit--current-request-params nil
+  "Parsed JSON-RPC `:params' of the request currently executing.")
+
+(defvar mcpkit--suppress-tasks-p nil
+  "When non-nil, suppress task creation inside nested calls.")
+
+(defun mcpkit--generate-session-id ()
+  "Generate an unguessable MCP session identifier."
+  (let ((raw (mcpkit-tasks-generate-id)))
+    (if (string-prefix-p "tsk_" raw)
+        (concat "sess_" (substring raw 4))
+      (concat "sess_" raw))))
+
+(defun mcpkit--delete-session (sid)
+  "Delete session SID and cancel any tasks it owns."
+  (when (stringp sid)
+    (map-delete mcpkit--sessions sid)
+    (mcpkit-tasks-delete-session (mcpkit-tasks-default-store) sid)))
+
+(defun mcpkit--evict-sessions ()
+  "Expire idle sessions and enforce `mcpkit-session-max-count'."
+  (let ((now (float-time))
+        (ttl (max 1 mcpkit-session-idle-ttl))
+        expired)
+    (map-do (lambda (sid sess)
+              (when (> (- now (mcpkit-session-last-seen sess)) ttl)
+                (push sid expired)))
+            mcpkit--sessions)
+    (dolist (sid expired)
+      (mcpkit--delete-session sid))
+    (while (>= (map-length mcpkit--sessions) (max 1 mcpkit-session-max-count))
+      (let ((oldest (car (sort (map-values mcpkit--sessions)
+                               (lambda (a b)
+                                 (< (mcpkit-session-last-seen a)
+                                    (mcpkit-session-last-seen b)))))))
+        (if oldest
+            (mcpkit--delete-session (mcpkit-session-id oldest))
+          (clrhash mcpkit--sessions))))))
+
+(defun mcpkit--create-session (protocol-version client-tasks-p)
+  "Create, store, and return a new `mcpkit-session'."
+  (mcpkit--evict-sessions)
+  (let* ((now (float-time))
+         (sid (mcpkit--generate-session-id))
+         (sess (make-mcpkit-session--raw
+                :id sid
+                :protocol-version protocol-version
+                :client-tasks-p (and client-tasks-p t)
+                :created-at now
+                :last-seen now)))
+    (setf (map-elt mcpkit--sessions sid) sess)
+    sess))
+
+(defun mcpkit--lookup-session (sid)
+  "Return active `mcpkit-session' for SID, expiring if idle."
+  (when (and (stringp sid) (not (string-empty-p sid)))
+    (when-let* ((sess (map-elt mcpkit--sessions sid)))
+      (let ((now (float-time)))
+        (if (> (- now (mcpkit-session-last-seen sess))
+               (max 1 mcpkit-session-idle-ttl))
+            (progn
+              (mcpkit--delete-session sid)
+              nil)
+          (setf (mcpkit-session-last-seen sess) now)
+          sess)))))
+
+(defun mcpkit--session-id-from-headers (headers)
+  "Return the `Mcp-Session-Id' value from `web-server' HEADERS, or nil."
+  (or (cdr (assq :MCP-SESSION-ID headers))
+      (cl-loop for pair in headers
+               when (and (consp pair)
+                         (stringp (car pair))
+                         (equal (downcase (car pair)) "mcp-session-id"))
+               return (cdr pair))))
+
+(defun mcpkit--resolve-task-session-id ()
+  "Return owning session ID for task operations, or nil."
+  (cond
+   (mcpkit--current-session
+    (mcpkit-session-id mcpkit--current-session))
+   ((and mcpkit-task-allow-stateless-localhost
+         (not mcpkit--invalid-session-header-p))
+    "__localhost__")
+   (t nil)))
+
+(defun mcpkit--capabilities-have-tasks-p (caps)
+  "Return non-nil if capability plist CAPS declares tasks extension."
+  (when (listp caps)
+    (let ((exts (plist-get caps :extensions)))
+      (and (listp exts)
+           (plist-member exts :io.modelcontextprotocol/tasks)))))
+
 ;;; MCP Protocol Handlers
 
-(defconst mcpkit--supported-protocol-versions '("2024-11-05" "2025-11-25")
-  "MCP protocol versions supported by mcpkit.")
+(defconst mcpkit--supported-protocol-versions
+  '("2024-11-05" "2025-03-26" "2025-06-18" "2025-11-25")
+  "Base MCP protocol versions supported by mcpkit.")
 
-(defun mcpkit--server-capabilities ()
-  "Return MCP server capabilities plist."
-  (list :tools (list :listChanged :json-false)
-        :prompts (list :listChanged :json-false)
-        :resources (list :subscribe :json-false :listChanged :json-false)))
+(defun mcpkit--supported-versions ()
+  "Return supported MCP protocol versions for current configuration."
+  (if mcpkit-enable-tasks
+      (append mcpkit--supported-protocol-versions '("2026-07-28"))
+    mcpkit--supported-protocol-versions))
+
+(defun mcpkit--server-capabilities (&optional protocol-version)
+  "Return MCP server capabilities plist for PROTOCOL-VERSION."
+  (let ((caps (list :tools (list :listChanged :json-false)
+                    :prompts (list :listChanged :json-false)
+                    :resources (list :subscribe :json-false :listChanged :json-false))))
+    (when (and mcpkit-enable-tasks
+               (or (null protocol-version)
+                   (equal protocol-version "2026-07-28")))
+      (setq caps (plist-put caps :extensions
+                            (list :io.modelcontextprotocol/tasks
+                                  (make-hash-table :test #'equal)))))
+    caps))
 
 (defun mcpkit--handle-initialize (id &optional params)
   "Handle MCP initialize request for ID and PARAMS and return response plist."
   (let* ((req-ver (and (listp params) (plist-get params :protocolVersion)))
          (version (if (and (stringp req-ver)
-                           (member req-ver mcpkit--supported-protocol-versions))
+                           (member req-ver (mcpkit--supported-versions)))
                       req-ver
-                    "2024-11-05")))
+                    "2024-11-05"))
+         (client-tasks-p (mcpkit--capabilities-have-tasks-p
+                          (and (listp params) (plist-get params :capabilities))))
+         (sess (mcpkit--create-session version client-tasks-p)))
+    (setq mcpkit--current-session sess)
+    (when (consp mcpkit--issued-session-cell)
+      (setcar mcpkit--issued-session-cell (mcpkit-session-id sess)))
     (mcpkit--make-success-response
      id
      (list :protocolVersion version
-           :capabilities (mcpkit--server-capabilities)
+           :capabilities (mcpkit--server-capabilities version)
            :serverInfo (list :name "mcpkit" :version "0.1.0")))))
 
 ;; Clients (Claude Code) probe `server/discover' before `initialize'; without
@@ -832,12 +1006,15 @@ defaults to `mcpkit--active-services'."
 
 (defun mcpkit--handle-server-discover (id &optional _params)
   "Handle MCP server/discover request for ID and return response plist."
-  (let ((info (list :name "mcpkit" :version "0.1.0")))
+  (let* ((info (list :name "mcpkit" :version "0.1.0"))
+         (versions (mcpkit--supported-versions))
+         (caps (mcpkit--server-capabilities
+                (when mcpkit-enable-tasks "2026-07-28"))))
     (mcpkit--make-success-response
      id
      (list :resultType "complete"
-           :supportedVersions (vconcat mcpkit--supported-protocol-versions)
-           :capabilities (mcpkit--server-capabilities)
+           :supportedVersions (vconcat versions)
+           :capabilities caps
            :serverInfo info
            :_meta (list :io.modelcontextprotocol/serverInfo info)
            :instructions mcpkit--server-instructions))))
@@ -1103,25 +1280,113 @@ A nil `:properties' would encode as null; encode it as an empty object."
                                 (delq nil effective-tools)))))
     (mcpkit--make-success-response id (list :tools descriptors))))
 
-(defun mcpkit--finish-tool-call (id tool tool-name result start-time done-callback)
-  "Complete tool call for ID and TOOL with RESULT, invoking DONE-CALLBACK."
+(defun mcpkit--request-protocol-version (&optional params)
+  "Return effective MCP protocol version for PARAMS and active session."
+  (let* ((p (or params mcpkit--current-request-params))
+         (meta (and (listp p) (plist-get p :_meta)))
+         (meta-ver (and (listp meta)
+                        (plist-get meta :io.modelcontextprotocol/protocolVersion))))
+    (cond
+     ((and (stringp meta-ver) (member meta-ver (mcpkit--supported-versions)))
+      meta-ver)
+     (mcpkit--current-session
+      (mcpkit-session-protocol-version mcpkit--current-session))
+     (t "2024-11-05"))))
+
+(defun mcpkit--request-client-tasks-p (&optional params)
+  "Return non-nil if caller for PARAMS supports `io.modelcontextprotocol/tasks'."
+  (let* ((p (or params mcpkit--current-request-params))
+         (meta (and (listp p) (plist-get p :_meta))))
+    (if (and (listp meta)
+             (plist-member meta :io.modelcontextprotocol/clientCapabilities))
+        (mcpkit--capabilities-have-tasks-p
+         (plist-get meta :io.modelcontextprotocol/clientCapabilities))
+      (and mcpkit--current-session
+           (mcpkit-session-client-tasks-p mcpkit--current-session)))))
+
+(defun mcpkit--tool-allows-task-p (tool decoded-args)
+  "Return non-nil if TOOL permits task augmentation for DECODED-ARGS."
+  (let ((policy (mcpkit-tool-task-support tool)))
+    (cond
+     ((eq policy 'optional) t)
+     ((functionp policy) (and (funcall policy decoded-args) t))
+     (t nil))))
+
+(defun mcpkit--should-create-task-p (tool decoded-args params)
+  "Return non-nil if `tools/call' should create a task for TOOL."
+  (and mcpkit-enable-tasks
+       (not mcpkit--suppress-tasks-p)
+       (mcpkit--tool-allows-task-p tool decoded-args)
+       (equal (mcpkit--request-protocol-version params) "2026-07-28")
+       (mcpkit--request-client-tasks-p params)
+       (mcpkit--resolve-task-session-id)))
+
+(defun mcpkit--normalize-tool-result (tool result &optional protocol-version)
+  "Encode RESULT using TOOL's encoder into a `CallToolResult' plist.
+Includes `:resultType \"complete\"' when PROTOCOL-VERSION is \"2026-07-28\"."
+  (let* ((encode-fn (or (mcpkit-tool-encode tool) #'mcpkit--default-encode))
+         (encoded (funcall encode-fn result))
+         (content-list (cond
+                        ((vectorp encoded) (append encoded nil))
+                        ((and (listp encoded) (plist-get encoded :type))
+                         (list encoded))
+                        ((listp encoded) encoded)
+                        (t (list encoded))))
+         (result-plist (list :content (vconcat content-list)
+                             :isError :json-false)))
+    (when (equal protocol-version "2026-07-28")
+      (setq result-plist (plist-put result-plist :resultType "complete")))
+    result-plist))
+
+(defun mcpkit--task-create-result (task)
+  "Format TASK as a 2026-07-28 `CreateTaskResult' plist."
+  (let ((res (list :resultType "task"
+                   :taskId (mcpkit-task-id task)
+                   :status (symbol-name (mcpkit-task-status task))
+                   :createdAt (mcpkit-task-created-at task)
+                   :lastUpdatedAt (mcpkit-task-last-updated-at task)
+                   :ttlMs (mcpkit-task-ttl-ms task)
+                   :pollIntervalMs (mcpkit-task-poll-interval-ms task))))
+    (when (mcpkit-task-status-message task)
+      (setq res (plist-put res :statusMessage (mcpkit-task-status-message task))))
+    res))
+
+(defun mcpkit--task-ack-result (task)
+  "Format TASK as a 2026-07-28 `TaskAckResult' plist."
+  (let ((res (list :resultType "complete"
+                   :taskId (mcpkit-task-id task)
+                   :status (symbol-name (mcpkit-task-status task))
+                   :createdAt (mcpkit-task-created-at task)
+                   :lastUpdatedAt (mcpkit-task-last-updated-at task)
+                   :ttlMs (mcpkit-task-ttl-ms task)
+                   :pollIntervalMs (mcpkit-task-poll-interval-ms task))))
+    (when (mcpkit-task-status-message task)
+      (setq res (plist-put res :statusMessage (mcpkit-task-status-message task))))
+    (pcase (mcpkit-task-status task)
+      ('completed
+       (setq res (plist-put res :result (mcpkit-task-result task))))
+      ('failed
+       (setq res (plist-put res :error (mcpkit-task-error task)))))
+    res))
+
+(defun mcpkit--finish-tool-call (id tool tool-name result start-time done-callback
+                                  &optional protocol-version)
+  "Complete tool call for ID and TOOL with RESULT, invoking DONE-CALLBACK.
+PROTOCOL-VERSION overrides dynamic request version when non-nil."
   (let ((dur (* (- (float-time) start-time) 1000.0)))
-    (condition-case enc-err
-        (let* ((encode-fn (or (mcpkit-tool-encode tool) #'mcpkit--default-encode))
-               (encoded (funcall encode-fn result))
-               (content-list (cond
-                              ((vectorp encoded) (append encoded nil))
-                              ((and (listp encoded) (plist-get encoded :type)) (list encoded))
-                              ((listp encoded) encoded)
-                              (t (list encoded))))
-               (content-vec (vconcat content-list))
-               (result-plist (list :content content-vec :isError :json-false))
-               (resp (mcpkit--make-success-response id result-plist)))
-          (funcall done-callback 'success resp tool-name dur nil))
-      (error
-       (let* ((msg (format "Encode error: %s" (error-message-string enc-err)))
-              (resp (mcpkit--make-error-response id mcpkit-error-internal-error msg)))
-         (funcall done-callback 'error resp tool-name dur msg))))))
+    (if (and (listp result) (equal (plist-get result :resultType) "task"))
+        (funcall done-callback 'success
+                 (mcpkit--make-success-response id result)
+                 tool-name dur nil)
+      (condition-case enc-err
+          (let* ((ver (or protocol-version (mcpkit--request-protocol-version)))
+                 (result-plist (mcpkit--normalize-tool-result tool result ver))
+                 (resp (mcpkit--make-success-response id result-plist)))
+            (funcall done-callback 'success resp tool-name dur nil))
+        (error
+         (let* ((msg (format "Encode error: %s" (error-message-string enc-err)))
+                (resp (mcpkit--make-error-response id mcpkit-error-internal-error msg)))
+           (funcall done-callback 'error resp tool-name dur msg)))))))
 
 (defun mcpkit--missing-required-argument (tool arguments)
   "Return name of first missing required parameter for TOOL in ARGUMENTS, or nil."
@@ -1188,10 +1453,75 @@ Delegates to the tool's `log-name' function when it defines one."
               (fn (mcpkit-tool-log-name tool)))
     (funcall fn arguments active-services)))
 
+(defun mcpkit--run-tool-as-task (id tool tool-name decoded-args params start wrapped-done)
+  "Start TOOL as an async task for ID and reply immediately with handle."
+  (let* ((session-id (mcpkit--resolve-task-session-id))
+         (meta (and (listp params) (plist-get params :_meta)))
+         (ttl-ms (and (listp meta) (plist-get meta :io.modelcontextprotocol/ttlMs)))
+         (store (mcpkit-tasks-default-store)))
+    (condition-case cap-err
+        (let* ((task (mcpkit-tasks-create store session-id tool-name :ttl-ms ttl-ms))
+               (task-id (mcpkit-task-id task))
+               (called nil)
+               (task-done
+                (lambda (&rest cb-args)
+                  (unless called
+                    (setq called t)
+                    (cond
+                     ((and (car cb-args) (eq (car cb-args) 'success))
+                      (let ((res (plist-get (cadr cb-args) :result)))
+                        (mcpkit-tasks-complete store task-id res)))
+                     ((and (car cb-args) (eq (car cb-args) 'error))
+                      (let* ((err-pl (plist-get (cadr cb-args) :error))
+                             (msg (or (plist-get err-pl :message) "Tool failed")))
+                        (mcpkit-tasks-fail store task-id
+                                           (or (plist-get err-pl :code)
+                                               mcpkit-error-internal-error)
+                                           msg)))
+                     ((and (>= (length cb-args) 2) (car cb-args))
+                      (let* ((err-val (car cb-args))
+                             (msg (if (stringp err-val) err-val
+                                    (format "%s" err-val))))
+                        (mcpkit-tasks-fail store task-id
+                                           mcpkit-error-internal-error msg)))
+                     (t
+                      (let ((val (cond
+                                  ((>= (length cb-args) 2) (cadr cb-args))
+                                  ((= (length cb-args) 1) (car cb-args))
+                                  (t nil))))
+                        (condition-case enc-err
+                            (let ((norm (mcpkit--normalize-tool-result
+                                         tool val "2026-07-28")))
+                              (mcpkit-tasks-complete store task-id norm))
+                          (error
+                           (mcpkit-tasks-fail
+                            store task-id mcpkit-error-internal-error
+                            (format "Encode error: %s"
+                                    (error-message-string enc-err))))))))))))
+          (with-mcpkit-task task
+            (condition-case handler-err
+                (funcall (mcpkit-tool-handler tool) decoded-args task-done)
+              (error
+               (unless called
+                 (setq called t)
+                 (mcpkit-tasks-fail store task-id mcpkit-error-internal-error
+                                    (error-message-string handler-err))))))
+          (let ((dur (* (- (float-time) start) 1000.0))
+                (resp (mcpkit--make-success-response
+                       id (mcpkit--task-create-result task))))
+            (funcall wrapped-done 'success resp tool-name dur nil)))
+      (mcpkit-task-capacity-error
+       (let* ((dur (* (- (float-time) start) 1000.0))
+              (msg (error-message-string cap-err))
+              (resp (mcpkit--make-error-response
+                     id mcpkit-error-internal-error msg)))
+         (funcall wrapped-done 'error resp tool-name dur msg))))))
+
 (defun mcpkit--handle-tools-call (id params active-services done-callback &optional start-time)
   "Handle MCP tools/call request for ID and PARAMS on ACTIVE-SERVICES.
 Invoke DONE-CALLBACK with status, response-plist, tool-name, dur, msg."
   (let* ((start (or start-time (float-time)))
+         (mcpkit--current-request-params (or params mcpkit--current-request-params))
          (requested-name (plist-get params :name))
          (tool-name (mcpkit--canonical-call-name requested-name active-services))
          (arguments (plist-get params :arguments))
@@ -1227,36 +1557,40 @@ Invoke DONE-CALLBACK with status, response-plist, tool-name, dur, msg."
           (let* ((decode-fn (mcpkit-tool-decode tool))
                  (decoded-args (if (or (null decode-fn) (eq decode-fn #'identity))
                                    (mcpkit--default-decode-args tool (or arguments nil))
-                                 (funcall decode-fn (or arguments nil))))
-                 (called nil)
-                 (tool-done
-                  (lambda (&rest cb-args)
-                    (unless called
-                      (setq called t)
-                      (let ((dur (* (- (float-time) start) 1000.0)))
-                        (cond
-                         ((and (car cb-args) (memq (car cb-args) '(success error)))
-                          (apply wrapped-done cb-args))
-                         ((and (>= (length cb-args) 2) (car cb-args))
-                          (let* ((err-val (car cb-args))
-                                 (msg (if (stringp err-val) err-val (format "%s" err-val)))
-                                 (resp (mcpkit--make-error-response id mcpkit-error-internal-error msg)))
-                            (funcall wrapped-done 'error resp tool-name dur msg)))
-                         ((>= (length cb-args) 2)
-                          (mcpkit--finish-tool-call id tool tool-name (cadr cb-args) start wrapped-done))
-                         ((= (length cb-args) 1)
-                          (mcpkit--finish-tool-call id tool tool-name (car cb-args) start wrapped-done))
-                         (t
-                          (mcpkit--finish-tool-call id tool tool-name nil start wrapped-done))))))))
-            (condition-case handler-err
-                (funcall (mcpkit-tool-handler tool) decoded-args tool-done)
-              (error
-               (unless called
-                 (setq called t)
-                 (let* ((dur (* (- (float-time) start) 1000.0))
-                        (msg (error-message-string handler-err))
-                        (resp (mcpkit--make-error-response id mcpkit-error-internal-error msg)))
-                   (funcall wrapped-done 'error resp tool-name dur msg))))))
+                                 (funcall decode-fn (or arguments nil)))))
+            (if (mcpkit--should-create-task-p tool decoded-args params)
+                (mcpkit--run-tool-as-task
+                 id tool tool-name decoded-args params start wrapped-done)
+              (let* ((called nil)
+                     (req-ver (mcpkit--request-protocol-version params))
+                     (tool-done
+                      (lambda (&rest cb-args)
+                        (unless called
+                          (setq called t)
+                          (let ((dur (* (- (float-time) start) 1000.0)))
+                            (cond
+                             ((and (car cb-args) (memq (car cb-args) '(success error)))
+                              (apply wrapped-done cb-args))
+                             ((and (>= (length cb-args) 2) (car cb-args))
+                              (let* ((err-val (car cb-args))
+                                     (msg (if (stringp err-val) err-val (format "%s" err-val)))
+                                     (resp (mcpkit--make-error-response id mcpkit-error-internal-error msg)))
+                                (funcall wrapped-done 'error resp tool-name dur msg)))
+                             ((>= (length cb-args) 2)
+                              (mcpkit--finish-tool-call id tool tool-name (cadr cb-args) start wrapped-done req-ver))
+                             ((= (length cb-args) 1)
+                              (mcpkit--finish-tool-call id tool tool-name (car cb-args) start wrapped-done req-ver))
+                             (t
+                              (mcpkit--finish-tool-call id tool tool-name nil start wrapped-done req-ver))))))))
+                (condition-case handler-err
+                    (funcall (mcpkit-tool-handler tool) decoded-args tool-done)
+                  (error
+                   (unless called
+                     (setq called t)
+                     (let* ((dur (* (- (float-time) start) 1000.0))
+                            (msg (error-message-string handler-err))
+                            (resp (mcpkit--make-error-response id mcpkit-error-internal-error msg)))
+                       (funcall wrapped-done 'error resp tool-name dur msg))))))))
         (error
          (let* ((dur (* (- (float-time) start) 1000.0))
                 (msg (format "Decode error: %s" (error-message-string decode-err)))
@@ -1280,6 +1614,93 @@ Invoke DONE-CALLBACK with status, response-plist, tool-name, dur, msg."
         (funcall callback status resp tool-name dur msg)
       (funcall callback status resp tool-name dur msg req resp-pl))))
 
+(defun mcpkit--handle-tasks-get (id params done-callback start-time)
+  "Handle MCP `tasks/get' request for ID and PARAMS."
+  (let* ((session-id (mcpkit--resolve-task-session-id))
+         (task-id (and (listp params) (plist-get params :taskId)))
+         (wait-p (and (listp params)
+                      (let ((w (plist-get params :wait)))
+                        (and w (not (eq w :json-false))))))
+         (wait-ms (and (listp params) (plist-get params :waitMs)))
+         (reply-err
+          (lambda (code msg)
+            (let ((dur (* (- (float-time) start-time) 1000.0)))
+              (funcall done-callback 'error
+                       (mcpkit--make-error-response id code msg)
+                       "tasks/get" dur msg)))))
+    (cond
+     ((not mcpkit-enable-tasks)
+      (funcall reply-err mcpkit-error-method-not-found
+               "Method not found: tasks/get"))
+     ((null session-id)
+      (funcall reply-err mcpkit-error-invalid-params
+               "Invalid params: task not found"))
+     ((not (and (stringp task-id) (not (string-empty-p task-id))))
+      (funcall reply-err mcpkit-error-invalid-params
+               "Invalid params: missing or invalid taskId"))
+     ((or wait-p (and (integerp wait-ms) (> wait-ms 0)))
+      (let* ((req-secs (if (and (integerp wait-ms) (> wait-ms 0))
+                           (/ wait-ms 1000.0)
+                         mcpkit-task-wait-timeout))
+             (timeout (min (max 0.01 req-secs)
+                           (max 0.01 mcpkit-task-wait-timeout))))
+        (mcpkit-tasks-await
+         (mcpkit-tasks-default-store) session-id task-id
+         (lambda (outcome task)
+           (if (memq outcome '(:not-found :shutdown))
+               (funcall reply-err mcpkit-error-invalid-params
+                        "Invalid params: task not found")
+             (let ((dur (* (- (float-time) start-time) 1000.0)))
+               (funcall done-callback 'success
+                        (mcpkit--make-success-response
+                         id (mcpkit--task-ack-result task))
+                        "tasks/get" dur nil))))
+         timeout)))
+     (t
+      (let ((task (mcpkit-tasks-get (mcpkit-tasks-default-store)
+                                    session-id task-id)))
+        (if (null task)
+            (funcall reply-err mcpkit-error-invalid-params
+                     "Invalid params: task not found")
+          (let ((dur (* (- (float-time) start-time) 1000.0)))
+            (funcall done-callback 'success
+                     (mcpkit--make-success-response
+                      id (mcpkit--task-ack-result task))
+                     "tasks/get" dur nil))))))))
+
+(defun mcpkit--handle-tasks-cancel (id params done-callback start-time)
+  "Handle MCP `tasks/cancel' request for ID and PARAMS."
+  (let* ((session-id (mcpkit--resolve-task-session-id))
+         (task-id (and (listp params) (plist-get params :taskId)))
+         (reply-err
+          (lambda (code msg)
+            (let ((dur (* (- (float-time) start-time) 1000.0)))
+              (funcall done-callback 'error
+                       (mcpkit--make-error-response id code msg)
+                       "tasks/cancel" dur msg)))))
+    (cond
+     ((not mcpkit-enable-tasks)
+      (funcall reply-err mcpkit-error-method-not-found
+               "Method not found: tasks/cancel"))
+     ((null session-id)
+      (funcall reply-err mcpkit-error-invalid-params
+               "Invalid params: task not found"))
+     ((not (and (stringp task-id) (not (string-empty-p task-id))))
+      (funcall reply-err mcpkit-error-invalid-params
+               "Invalid params: missing or invalid taskId"))
+     (t
+      (let ((task (mcpkit-tasks-cancel (mcpkit-tasks-default-store)
+                                       session-id task-id
+                                       "Cancelled by client")))
+        (if (null task)
+            (funcall reply-err mcpkit-error-invalid-params
+                     "Invalid params: task not found")
+          (let ((dur (* (- (float-time) start-time) 1000.0)))
+            (funcall done-callback 'success
+                     (mcpkit--make-success-response
+                      id (mcpkit--task-ack-result task))
+                     "tasks/cancel" dur nil))))))))
+
 (defun mcpkit--handle-request-payload (body-string active-services done-callback)
   "Parse BODY-STRING and dispatch JSON-RPC request for ACTIVE-SERVICES.
 Invoke DONE-CALLBACK with status, resp, tool-name, dur, msg, req, resp-pl."
@@ -1290,6 +1711,7 @@ Invoke DONE-CALLBACK with status, resp, tool-name, dur, msg, req, resp-pl."
                (id (plist-get request :id))
                (method (plist-get request :method))
                (params (plist-get request :params))
+               (mcpkit--current-request-params params)
                (notification-p (not (plist-member request :id)))
                (inner-done
                 (lambda (status resp tool-name dur msg &optional req resp-pl)
@@ -1318,6 +1740,10 @@ Invoke DONE-CALLBACK with status, resp, tool-name, dur, msg, req, resp-pl."
               (funcall inner-done 'success resp "tools/list" dur nil)))
            ((equal method "tools/call")
             (mcpkit--handle-tools-call id params active-services inner-done start-time))
+           ((equal method "tasks/get")
+            (mcpkit--handle-tasks-get id params inner-done start-time))
+           ((equal method "tasks/cancel")
+            (mcpkit--handle-tasks-cancel id params inner-done start-time))
            ((equal method "prompts/list")
             (let* ((dur (* (- (float-time) start-time) 1000.0))
                    (resp (mcpkit--handle-prompts-list id active-services)))
@@ -1459,6 +1885,8 @@ Matches both un-namespaced and namespaced tool names."
                        ((equal op-name "resources/list") #'mcpkit--handle-resources-list)
                        ((equal op-name "resources/templates/list") #'mcpkit--handle-resources-templates-list)
                        ((equal op-name "resources/read") #'mcpkit--handle-resources-read)
+                       ((equal op-name "tasks/get") #'mcpkit--handle-tasks-get)
+                       ((equal op-name "tasks/cancel") #'mcpkit--handle-tasks-cancel)
                        ((and op-name (string-prefix-p "notifications/" op-name))
                         #'mcpkit--handle-request-payload)
                        (t #'mcpkit--log)))
@@ -1501,7 +1929,7 @@ Emits structured `logx' events categorized by subsystem."
                      (member tool-name '("initialize" "server/discover" "tools/list"
                                          "prompts/list" "prompts/get"
                                          "resources/list" "resources/templates/list"
-                                         "resources/read"))
+                                         "resources/read" "tasks/get" "tasks/cancel"))
                      (string-prefix-p "notifications/" (format "%s" (or tool-name "")))))
          (is-tool (and has-name (not is-rpc)))
          (tname (if has-name (format "%s" tool-name) "-"))
@@ -1593,22 +2021,52 @@ the complete catalog per endpoint URL.  Any other value is ignored."
                         (ws-requests server))))
     (ignore-errors (delete-process proc))))
 
+(defun mcpkit--handle-delete-request (proc headers)
+  "Handle HTTP DELETE /mcp request on PROC using HEADERS."
+  (let ((sid (mcpkit--session-id-from-headers headers)))
+    (when (and (processp proc) (process-live-p proc))
+      (cond
+       ((or (null sid) (string-empty-p sid))
+        (ws-response-header proc 400
+                            '("Connection" . "close")
+                            (cons "Content-Length" "0")))
+       ((map-elt mcpkit--sessions sid)
+        (mcpkit--delete-session sid)
+        (ws-response-header proc 200
+                            '("Connection" . "close")
+                            (cons "Content-Length" "0")))
+       (t
+        (ws-response-header proc 404
+                            '("Connection" . "close")
+                            (cons "Content-Length" "0")))))))
+
 (defun mcpkit--handle-request (request)
   "HTTP request handler called by `web-server' for REQUEST."
   (let ((proc (oref request process))
         (body (oref request body))
         (headers (oref request headers)))
-    (if (seq-some (lambda (m) (assq m headers)) '(:GET :HEAD :DELETE :PUT :OPTIONS))
-        ;; Streamable HTTP clients probe with GET for an SSE stream and retry;
-        ;; decline with 405 instead of reporting a bogus JSON parse error.
-        (when (and (processp proc) (process-live-p proc))
-          (ws-response-header proc 405
-                              '("Allow" . "POST")
-                              '("Connection" . "close")
-                              (cons "Content-Length" "0")))
-      (let ((mcpkit-search-mode (mcpkit--effective-search-mode headers))
-            (responded nil)
-            (kept-alive nil))
+    (cond
+     ((assq :DELETE headers)
+      (mcpkit--handle-delete-request proc headers))
+     ((seq-some (lambda (m) (assq m headers)) '(:GET :HEAD :PUT :OPTIONS))
+      ;; Streamable HTTP clients probe with GET for an SSE stream and retry;
+      ;; decline with 405 instead of reporting a bogus JSON parse error.
+      (when (and (processp proc) (process-live-p proc))
+        (ws-response-header proc 405
+                            '("Allow" . "POST")
+                            '("Connection" . "close")
+                            (cons "Content-Length" "0"))))
+     (t
+      (let* ((req-sid (mcpkit--session-id-from-headers headers))
+             (session (and req-sid (mcpkit--lookup-session req-sid)))
+             (mcpkit--current-session session)
+             (mcpkit--invalid-session-header-p
+              (and (stringp req-sid) (not (string-empty-p req-sid)) (null session)))
+             (issued-cell (list nil))
+             (mcpkit--issued-session-cell issued-cell)
+             (mcpkit-search-mode (mcpkit--effective-search-mode headers))
+             (responded nil)
+             (kept-alive nil))
         (mcpkit--handle-request-payload
          body
          mcpkit--active-services
@@ -1618,17 +2076,24 @@ the complete catalog per endpoint URL.  Any other value is ignored."
                    (let ((json-str (unless (eq status 'notification)
                                      (if (stringp response-payload)
                                          response-payload
-                                       (mcpkit--serialize-response response-payload)))))
+                                       (mcpkit--serialize-response response-payload))))
+                         (issued-sid (car issued-cell)))
                      (when (and (processp proc) (process-live-p proc))
                        (if (eq status 'notification)
-                           (ws-response-header proc 202
-                                               '("Connection" . "close")
-                                               (cons "Content-Length" "0"))
-                         (ws-response-header proc 200
-                                             '("Content-Type" . "application/json; charset=utf-8")
-                                             '("Connection" . "close")
-                                             (cons "Content-Length"
-                                                   (number-to-string (string-bytes json-str))))
+                           (apply #'ws-response-header proc 202
+                                  (delq nil
+                                        (list '("Connection" . "close")
+                                              (when issued-sid
+                                                (cons "Mcp-Session-Id" issued-sid))
+                                              (cons "Content-Length" "0"))))
+                         (apply #'ws-response-header proc 200
+                                (delq nil
+                                      (list '("Content-Type" . "application/json; charset=utf-8")
+                                            '("Connection" . "close")
+                                            (when issued-sid
+                                              (cons "Mcp-Session-Id" issued-sid))
+                                            (cons "Content-Length"
+                                                  (number-to-string (string-bytes json-str))))))
                          (process-send-string proc json-str)))
                      (mcpkit--log status tool-name duration-ms err-msg
                                   (or req-payload body)
@@ -1643,7 +2108,7 @@ the complete catalog per endpoint URL.  Any other value is ignored."
                (mcpkit--finish-http-connection proc)))))
         (unless responded
           (setq kept-alive t)
-          :keep-alive)))))
+          :keep-alive))))))
 
 ;;;###autoload
 (cl-defun mcpkit-start-service (name-or-service &key (on-collision 'namespace) port)
@@ -1961,6 +2426,10 @@ new port."
 (defun mcpkit-stop-all-services ()
   "Conversely stop all active MCP services and shut down the HTTP server."
   (interactive)
+  (when (fboundp 'mcpkit-tasks-shutdown)
+    (mcpkit-tasks-shutdown (mcpkit-tasks-default-store)))
+  (when (hash-table-p mcpkit--sessions)
+    (clrhash mcpkit--sessions))
   (when (boundp 'mcpkit--active-services)
     (let ((active (copy-sequence mcpkit--active-services)))
       (dolist (entry active)
