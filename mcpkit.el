@@ -67,7 +67,11 @@
 Returns the name to log for a call, or nil.  Wrapper tools use it to be
 logged as the tool they invoke.")
   (task-support nil :type (or null symbol function)
-                :documentation "Task policy: nil/forbidden, optional, or fn."))
+                :documentation "Task policy: nil/forbidden, optional, or fn.")
+  (async nil :type boolean
+         :documentation "Non-nil when handler calls DONE asynchronously.")
+  (blocking nil :type boolean
+            :documentation "Non-nil when tool opts into synchronous blocking."))
 
 (cl-defstruct (mcpkit-prompt
                (:constructor make-mcpkit-prompt)
@@ -178,15 +182,48 @@ Alternatively returns NAME-OR-SERVICE if already a SERVICE instance."
 
 ;;; Tool Registration
 
-(cl-defun mcpkit--register-tool (service-or-name tool-name-sym description input-schema decode encode _async handler-fn
-                                                  &key source-file source-line aliases task-support)
+(defcustom mcpkit-blocking-policy 'allow
+  "Policy for tools registered without `:async t' or `:blocking t'.
+- `allow': Register silently.
+- `warn': Log a warning via `logx-warn'.
+- `error': Signal `user-error' unless `:async t' or `:blocking t'."
+  :type '(choice (const :tag "Allow silently" allow)
+                 (const :tag "Warn via logx" warn)
+                 (const :tag "Signal user-error" error))
+  :group 'mcpkit)
+
+(defconst mcpkit--tool-registration-keywords
+  '(:description :input-schema :decode :encode :async :blocking
+                 :aliases :task-support)
+  "Valid leading keyword arguments accepted by `mcpkit-register-tool'.")
+
+(defun mcpkit-tool-execution-mode (tool)
+  "Return TOOL's declared execution mode: `async', `blocking', or `default'."
+  (cond
+   ((mcpkit-tool-async tool) 'async)
+   ((mcpkit-tool-blocking tool) 'blocking)
+   (t 'default)))
+
+(defun mcpkit-blocking-tools (&optional active-services)
+  "Return names of tools in ACTIVE-SERVICES opting into `:blocking t'."
+  (seq-map #'mcpkit-tool-name
+           (seq-filter #'mcpkit-tool-blocking
+                       (mcpkit--normalize-tools
+                        (or active-services mcpkit--active-services)))))
+
+(cl-defun mcpkit--register-tool (service-or-name tool-name-sym description input-schema decode encode async handler-fn
+                                                  &key source-file source-line aliases task-support blocking)
   "Register tool TOOL-NAME-SYM on SERVICE-OR-NAME with HANDLER-FN.
+ASYNC non-nil records an asynchronous handler.  BLOCKING non-nil marks
+an explicit opt-in to synchronous blocking execution.
 ALIASES is an optional list of old tool names to redirect to this tool.
 TASK-SUPPORT controls task augmentation (nil, \\='forbidden, \\='optional,
 or a predicate function)."
   (unless (or (memq task-support '(nil forbidden optional))
               (functionp task-support))
     (user-error "Invalid :task-support %S" task-support))
+  (when (and async blocking)
+    (user-error "Tool `%s' cannot set both :async and :blocking" tool-name-sym))
   (let ((service (mcpkit-get-service service-or-name)))
     (unless service
       (user-error "Service `%s' not found" service-or-name))
@@ -210,7 +247,17 @@ or a predicate function)."
                   :service svc-sym
                   :source-file source-file
                   :source-line source-line
-                  :task-support task-support)))
+                  :task-support task-support
+                  :async (not (null async))
+                  :blocking (not (null blocking)))))
+      (when (and (not async) (not blocking))
+        (pcase mcpkit-blocking-policy
+          ('error
+           (user-error "Tool `%s' must declare :async t or :blocking t" canonical))
+          ('warn
+           (logx-warn :cat 'mcpkit
+                      :msg (format "Tool `%s' declares neither :async t nor :blocking t"
+                                   canonical)))))
       (setf (map-elt (mcpkit-service-tools service) name-str) tool)
       (dolist (alias aliases)
         (mcpkit-register-tool-alias
@@ -219,13 +266,14 @@ or a predicate function)."
       tool)))
 
 ;;;###autoload
-(cl-defmacro mcpkit-register-tool (name service-or-name &rest rest &key description input-schema decode encode async aliases task-support &allow-other-keys)
+(cl-defmacro mcpkit-register-tool (name service-or-name &rest rest &key description input-schema decode encode async blocking aliases task-support &allow-other-keys)
   "Register a tool NAME on SERVICE-OR-NAME with BODY.
 DESCRIPTION is a human-readable docstring.
 INPUT-SCHEMA is a JSON schema plist.
 DECODE is a function to decode arguments.
 ENCODE is a function to encode results.
 ASYNC if non-nil means BODY handles calling DONE asynchronously.
+BLOCKING if non-nil explicitly opts into synchronous blocking execution.
 ALIASES is an optional list of legacy tool names redirected here via
 `mcpkit-register-tool-alias'.
 TASK-SUPPORT controls task augmentation (nil, \\='forbidden, \\='optional,
@@ -244,6 +292,9 @@ BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
                      (ignore-errors (line-number-at-pos))))
          (body rest))
     (while (and body (keywordp (car body)))
+      (unless (memq (car body) mcpkit--tool-registration-keywords)
+        (error "Unknown keyword %S in `mcpkit-register-tool' for `%s'"
+               (car body) tool-sym))
       (setq body (cddr body)))
     (when (and (stringp (car body)) (cdr body) (not description))
       (setq description (car body)
@@ -271,7 +322,8 @@ BODY is the tool implementation, with ARGS (and DONE if ASYNC) bound."
         :source-file ,src-file
         :source-line ,src-line
         :aliases ,aliases
-        :task-support ,task-support))))
+        :task-support ,task-support
+        :blocking ,blocking))))
 
 ;;; JSON-RPC 2.0 Codec & Error Constants
 
@@ -503,7 +555,7 @@ registered to serve companion files strictly inside each skill root."
 
 (defun mcpkit--upgrade-tool-struct (tool &optional service-name)
   "Ensure TOOL has all slots of current `mcpkit-tool' definition."
-  (if (and (mcpkit-tool-p tool) (< (length tool) 12))
+  (if (and (mcpkit-tool-p tool) (< (length tool) 14))
       (make-mcpkit-tool
        :name (aref tool 1)
        :description (aref tool 2)
@@ -515,7 +567,9 @@ registered to serve companion files strictly inside each skill root."
        :source-file (and (>= (length tool) 9) (aref tool 8))
        :source-line (and (>= (length tool) 10) (aref tool 9))
        :log-name (and (>= (length tool) 11) (aref tool 10))
-       :task-support (and (>= (length tool) 12) (aref tool 11)))
+       :task-support (and (>= (length tool) 12) (aref tool 11))
+       :async (and (>= (length tool) 13) (aref tool 12))
+       :blocking (and (>= (length tool) 14) (aref tool 13)))
     tool))
 
 (defun mcpkit--service-tools-normalized (svc policy)

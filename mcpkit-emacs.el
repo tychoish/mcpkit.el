@@ -162,6 +162,7 @@
 
 ;; 3. eval (formerly emacs_eval; see `mcpkit-tool-aliases')
 (mcpkit-register-tool 'eval 'emacs
+  :blocking t
   :description "Last resort: evaluates arbitrary Emacs Lisp. Prefer a specific tool (use search_tools first); if you find yourself repeating a pattern here, it should be a tool."
   :input-schema '(:type "object"
                   :properties (:expression (:type "string" :description "Emacs Lisp code to evaluate"))
@@ -234,6 +235,7 @@
 
 ;; 6. emacs_describe
 (mcpkit-register-tool 'emacs_describe 'emacs
+  :blocking t
   :description "Look up symbol documentation (function, variable, face, key binding, and related apropos matches)."
   :input-schema '(:type "object"
                   :properties (:query (:type "string" :description "Symbol name or key sequence to describe"))
@@ -339,6 +341,7 @@
 
 ;; 8. emacs_search_replace
 (mcpkit-register-tool 'emacs_search_replace 'emacs
+  :blocking t
   :description "Search and replace text within a buffer, a single file, or project-wide."
   :input-schema '(:type "object"
                   :properties (:old (:type "string" :description "Target text or regexp to search for")

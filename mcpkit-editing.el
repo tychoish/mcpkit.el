@@ -131,6 +131,7 @@ struct, a symbol, or a string naming an already-defined service)."
 
   ;; 3. mcp_ast_grep
   (mcpkit-register-tool 'mcp_ast_grep service-or-name
+    :async t
     :description "Run the `ast-grep' CLI with PATTERN over PATH (defaulting to `default-directory') and return parsed matches."
     :input-schema '(:type "object"
                     :properties (:pattern (:type "string" :description "ast-grep pattern")
@@ -145,18 +146,45 @@ struct, a symbol, or a string naming an already-defined service)."
         (user-error "ast-grep executable not found (looked for `%s' on PATH)" mcpkit-editing-ast-grep-executable))
       (let* ((cmd-args (append (list "run" "--pattern" pattern "--json")
                                (when language (list "--lang" language))
-                               (list path))))
-        (with-temp-buffer
-          (let ((status (apply #'call-process exe nil t nil cmd-args)))
-            (unless (eql status 0)
-              (user-error "ast-grep exited with status %s: %s" status
-                          (string-trim (buffer-string))))
-            (let ((matches (condition-case err
-                                (json-parse-string (buffer-string) :object-type 'plist :array-type 'list)
-                              (error
-                               (user-error "Failed to parse ast-grep JSON output: %s"
-                                           (error-message-string err))))))
-              (list :matches matches)))))))
+                               (list path)))
+             (buf (generate-new-buffer " *mcpkit-ast-grep*"))
+             (settled nil))
+        (condition-case err
+            (make-process
+             :name "mcpkit-ast-grep"
+             :buffer buf
+             :noquery t
+             :command (cons exe cmd-args)
+             :sentinel
+             (lambda (proc _event)
+               (when (and (not settled) (not (process-live-p proc)))
+                 (setq settled t)
+                 (unwind-protect
+                     (let ((status (process-exit-status proc))
+                           (output (if (buffer-live-p buf)
+                                       (with-current-buffer buf (buffer-string))
+                                     "")))
+                       (if (not (eql status 0))
+                           (funcall done
+                                    (format "ast-grep exited with status %s: %s"
+                                            status (string-trim output))
+                                    nil)
+                         (condition-case parse-err
+                             (let ((matches (json-parse-string output
+                                                               :object-type 'plist
+                                                               :array-type 'list)))
+                               (funcall done nil (list :matches matches)))
+                           (error
+                            (funcall done
+                                     (format "Failed to parse ast-grep JSON output: %s"
+                                             (error-message-string parse-err))
+                                     nil)))))
+                   (when (buffer-live-p buf)
+                     (kill-buffer buf))))))
+          (error
+           (when (buffer-live-p buf)
+             (kill-buffer buf))
+           (funcall done (error-message-string err) nil))))))
 
   ;; 4. mcp_project_diagnostics
   (mcpkit-register-tool 'mcp_project_diagnostics service-or-name

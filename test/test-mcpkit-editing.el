@@ -17,10 +17,21 @@
     svc))
 
 (defun test-mcpkit-editing--call (svc tool-name args)
-  "Invoke TOOL-NAME on SVC's tool table with ARGS and return the raw result."
-  (let ((tool (gethash tool-name (mcpkit-service-tools svc))))
+  "Invoke TOOL-NAME on SVC's tool table with ARGS and return the raw result.
+Drives process output/timers so async handlers (like `mcp_ast_grep') finish."
+  (let ((tool (gethash tool-name (mcpkit-service-tools svc)))
+        (done nil)
+        (err nil)
+        (result nil)
+        (deadline (+ (float-time) 10)))
     (should tool)
-    (funcall (mcpkit-tool-handler tool) args (lambda (_status r) r))))
+    (funcall (mcpkit-tool-handler tool) args
+             (lambda (e r) (setq err e result r done t)))
+    (while (and (not done) (< (float-time) deadline))
+      (accept-process-output nil 0.01))
+    (should done)
+    (when err (error "%s" err))
+    result))
 
 (ert-deftest test-mcpkit-editing/registration ()
   "Test that all four editing tools are registered on the passed-in service."

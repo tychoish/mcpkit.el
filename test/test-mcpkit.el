@@ -805,5 +805,46 @@ not recorded in the live session's statistics."
         (when (buffer-live-p test-buf)
           (kill-buffer test-buf))))))
 
+(ert-deftest mcpkit-test-blocking-opt-in-metadata ()
+  "Verify :async, :blocking, policy checks, and unknown keyword rejection."
+  (mcpkit-test--with-clean-env
+    (let ((svc (mcpkit-define-service 'policy-svc)))
+      (mcpkit-register-tool t-async svc
+        :async t
+        :description "Async tool"
+        (funcall done nil "ok"))
+      (mcpkit-register-tool t-block svc
+        :blocking t
+        :description "Explicitly blocking tool"
+        "ok")
+      (mcpkit-register-tool t-default svc
+        :description "Default fast tool"
+        "ok")
+      (should (mcpkit-tool-async (gethash "t-async" (mcpkit-service-tools svc))))
+      (should-not (mcpkit-tool-blocking (gethash "t-async" (mcpkit-service-tools svc))))
+      (should (eq 'async (mcpkit-tool-execution-mode (gethash "t-async" (mcpkit-service-tools svc)))))
+      (should (mcpkit-tool-blocking (gethash "t-block" (mcpkit-service-tools svc))))
+      (should-not (mcpkit-tool-async (gethash "t-block" (mcpkit-service-tools svc))))
+      (should (eq 'blocking (mcpkit-tool-execution-mode (gethash "t-block" (mcpkit-service-tools svc)))))
+      (should (eq 'default (mcpkit-tool-execution-mode (gethash "t-default" (mcpkit-service-tools svc)))))
+      (should (equal '("t-block") (mcpkit-blocking-tools (list svc))))
+      ;; Contradictory :async and :blocking rejected.
+      (should-error
+       (mcpkit-register-tool t-both svc
+         :async t :blocking t :description "Bad" "no")
+       :type 'user-error)
+      ;; Strict policy rejects undeclared tool.
+      (let ((mcpkit-blocking-policy 'error))
+        (should-error
+         (mcpkit-register-tool t-undeclared svc :description "Bad" "no")
+         :type 'user-error))
+      ;; Unknown leading keyword rejected at macroexpansion time.
+      (should-error
+       (macroexpand
+        '(mcpkit-register-tool t-bad-kw svc
+           :description "Bad"
+           :handler (lambda (_args) "never run")))
+       :type 'error))))
+
 (provide 'test-mcpkit)
 ;;; test-mcpkit.el ends here
