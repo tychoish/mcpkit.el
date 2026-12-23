@@ -6,7 +6,8 @@
 (require 'cl-lib)
 (require 'url)
 
-(require 'test-helper nil t)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
+(require 'test-helper)
 (require 'mcpkit)
 (require 'mcpkit-proxy)
 (require 'mcpkit-search)

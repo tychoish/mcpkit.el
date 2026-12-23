@@ -35,21 +35,29 @@
 
 ;;; Default Encoders and Decoders
 
-(defconst mcpkit--valid-content-types
-  '("text" "image" "audio" "resource" "resource_link")
-  "Recognized MCP content block `:type' strings.")
+(defun mcpkit--content-plist-p (value)
+  "Return non-nil when VALUE is a nonempty JSON object plist."
+  (and (proper-list-p value)
+       (keywordp (car value))
+       (zerop (% (length value) 2))))
 
 (defun mcpkit--content-block-p (item)
-  "Return non-nil when ITEM is a plist representing an MCP content block.
-Domain result plists that happen to carry an unrelated `:type' field
-\(such as `:type \"plan\"') are not content blocks and must be serialized
-as text content."
-  (and (proper-list-p item)
-       (keywordp (car item))
-       (zerop (% (length item) 2))
-       (let ((ctype (plist-get item :type)))
-         (and (stringp ctype)
-              (member ctype mcpkit--valid-content-types)))))
+  "Return non-nil when ITEM has an MCP content type and required fields."
+  (when (mcpkit--content-plist-p item)
+    (pcase (plist-get item :type)
+      ("text" (stringp (plist-get item :text)))
+      ((or "image" "audio")
+       (and (stringp (plist-get item :data))
+            (stringp (plist-get item :mimeType))))
+      ("resource_link"
+       (and (stringp (plist-get item :uri))
+            (stringp (plist-get item :name))))
+      ("resource"
+       (let ((resource (plist-get item :resource)))
+         (and (mcpkit--content-plist-p resource)
+              (stringp (plist-get resource :uri))
+              (or (stringp (plist-get resource :text))
+                  (stringp (plist-get resource :blob)))))))))
 
 (defun mcpkit--default-encode (result)
   "Encode RESULT into an MCP content array."
@@ -57,7 +65,6 @@ as text content."
    ((mcpkit--content-block-p result)
     (list result))
    ((and (proper-list-p result)
-         result
          (seq-every-p #'mcpkit--content-block-p result))
     result)
    ((stringp result)

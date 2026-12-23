@@ -125,8 +125,8 @@ not recorded in the live session's statistics."
   "Test `mcpkit--default-encode' with strings, plists, and general objects."
   (should (equal (mcpkit--default-encode "hello")
                  '((:type "text" :text "hello"))))
-  (should (equal (mcpkit--default-encode '(:type "image" :data "xyz"))
-                 '((:type "image" :data "xyz"))))
+  (should (equal (mcpkit--default-encode '(:type "image" :data "AA==" :mimeType "image/png"))
+                 '((:type "image" :data "AA==" :mimeType "image/png"))))
   (should (equal (mcpkit--default-encode '((:type "text" :text "1") (:type "text" :text "2")))
                  '((:type "text" :text "1") (:type "text" :text "2"))))
   (should (equal (mcpkit--default-encode 123)
@@ -653,6 +653,33 @@ not recorded in the live session's statistics."
         (should (string-search "missing required parameter: bool_false"
                                (plist-get (plist-get resp :error) :message)))))))
 
+(ert-deftest mcpkit-test-default-encode-nil-as-empty-content ()
+  (should-not (mcpkit--default-encode nil))
+  (should (equal (plist-get (mcpkit--normalize-tool-result (make-mcpkit-tool) nil)
+                            :content)
+                 [])))
+
+(ert-deftest mcpkit-test-default-encode-validates-content-payloads ()
+  (let ((blocks '((:type "text" :text "")
+                  (:type "image" :data "AA==" :mimeType "image/png")
+                  (:type "audio" :data "AA==" :mimeType "audio/wav")
+                  (:type "resource_link" :uri "file:///foo" :name "foo")
+                  (:type "resource" :resource (:uri "file:///foo" :text ""))
+                  (:type "resource" :resource (:uri "file:///foo" :blob "AA==")))))
+    (dolist (block blocks)
+      (should (equal (mcpkit--default-encode block) (list block))))
+    (should (equal (mcpkit--default-encode blocks) blocks)))
+  (dolist (result '((:type "text" :id 17)
+                    (:type "text" :text 17)
+                    (:type "image" :data "AA==")
+                    (:type "audio" :mimeType "audio/wav" :data 17)
+                    (:type "resource_link" :uri "file:///foo")
+                    (:type "resource" :resource "file:///foo")
+                    (:type "resource" :resource (:uri "file:///foo" :text 17))
+                    ((:type "text" :text "valid") (:type "text" :id 17))))
+    (should (equal (mcpkit--default-encode result)
+                   (list (list :type "text" :text (format "%S" result)))))))
+
 (ert-deftest mcpkit-test-datatype-fidelity-return-encoding ()
   "Test return value encoding and serialization fidelity across diverse types."
   ;; String
@@ -674,8 +701,8 @@ not recorded in the live session's statistics."
     (should (string-search ":count 5" (plist-get (car enc) :text))))
 
   ;; Single custom content block
-  (let* ((enc (mcpkit--default-encode '(:type "resource" :uri "file:///foo"))))
-    (should (equal enc '((:type "resource" :uri "file:///foo")))))
+  (let* ((enc (mcpkit--default-encode '(:type "resource" :resource (:uri "file:///foo" :text "foo")))))
+    (should (equal enc '((:type "resource" :resource (:uri "file:///foo" :text "foo"))))))
 
   ;; Multiple content blocks
   (let* ((blocks '((:type "text" :text "chunk 1") (:type "text" :text "chunk 2")))
