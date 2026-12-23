@@ -130,7 +130,14 @@ not recorded in the live session's statistics."
   (should (equal (mcpkit--default-encode '((:type "text" :text "1") (:type "text" :text "2")))
                  '((:type "text" :text "1") (:type "text" :text "2"))))
   (should (equal (mcpkit--default-encode 123)
-                 '((:type "text" :text "123")))))
+                 '((:type "text" :text "123"))))
+  ;; Domain plists carrying an unrelated :type must encode as text content
+  (let ((domain '(:status "ok" :path "/tmp/plan.org" :type "plan")))
+    (should (equal (mcpkit--default-encode domain)
+                   (list (list :type "text" :text (format "%S" domain))))))
+  (let ((items '((:status "ok" :type "tracker") (:status "ok" :type "plan"))))
+    (should (equal (mcpkit--default-encode items)
+                   (list (list :type "text" :text (format "%S" items)))))))
 
 ;;; JSON-RPC Payload Parsing and Serialization
 

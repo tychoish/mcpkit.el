@@ -35,12 +35,30 @@
 
 ;;; Default Encoders and Decoders
 
+(defconst mcpkit--valid-content-types
+  '("text" "image" "audio" "resource" "resource_link")
+  "Recognized MCP content block `:type' strings.")
+
+(defun mcpkit--content-block-p (item)
+  "Return non-nil when ITEM is a plist representing an MCP content block.
+Domain result plists that happen to carry an unrelated `:type' field
+\(such as `:type \"plan\"') are not content blocks and must be serialized
+as text content."
+  (and (proper-list-p item)
+       (keywordp (car item))
+       (zerop (% (length item) 2))
+       (let ((ctype (plist-get item :type)))
+         (and (stringp ctype)
+              (member ctype mcpkit--valid-content-types)))))
+
 (defun mcpkit--default-encode (result)
   "Encode RESULT into an MCP content array."
   (cond
-   ((and (listp result) (plist-get result :type))
+   ((mcpkit--content-block-p result)
     (list result))
-   ((and (listp result) (seq-every-p (lambda (item) (and (listp item) (plist-get item :type))) result))
+   ((and (proper-list-p result)
+         result
+         (seq-every-p #'mcpkit--content-block-p result))
     result)
    ((stringp result)
     (list (list :type "text" :text result)))
@@ -1382,7 +1400,7 @@ Includes `:resultType \"complete\"' when PROTOCOL-VERSION is \"2026-07-28\"."
          (encoded (funcall encode-fn result))
          (content-list (cond
                         ((vectorp encoded) (append encoded nil))
-                        ((and (listp encoded) (plist-get encoded :type))
+                        ((mcpkit--content-block-p encoded)
                          (list encoded))
                         ((listp encoded) encoded)
                         (t (list encoded))))
