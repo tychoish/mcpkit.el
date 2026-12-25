@@ -217,15 +217,17 @@ could be found."
 
 ;;; Reverse Proxy Transport
 
-(defun mcpkit-proxy--forward-request (port body &optional query)
+(defun mcpkit-proxy--forward-request (port body &optional query extra-headers)
   "Forward BODY as an HTTP POST to localhost:PORT/mcp.
 QUERY, when non-nil, is appended to the target URL as a query string
 so per-request policy flags (e.g. `catalog=full') survive proxying.
+EXTRA-HEADERS is an optional alist of HTTP headers forwarded upstream.
 Return a cons (STATUS-CODE . RESPONSE-BODY-STRING).  Signals an error on
 transport failure (connection refused, timeout, etc)."
   (let* ((url-request-method "POST")
          (url-request-extra-headers
-          '(("Content-Type" . "application/json; charset=utf-8")))
+          (cons '("Content-Type" . "application/json; charset=utf-8")
+                extra-headers))
          (url-request-data (encode-coding-string (or body "") 'utf-8))
          (target-url (format "http://127.0.0.1:%d/mcp%s" port
                              (if query (concat "?" query) "")))
@@ -317,9 +319,17 @@ produce structured JSON-RPC error responses instead of a crash."
              (mcpkit-proxy--error-body id mcpkit-error-internal-error msg))))
          (t
           (condition-case err
-              (let* ((result (mcpkit-proxy--forward-request
-                              port body
-                              (mcpkit-proxy--request-query headers)))
+              (let* ((auth (mcpkit-proxy--header-value headers :AUTHORIZATION))
+                     (extra (when (and (stringp auth) (not (string-empty-p auth)))
+                              (list (cons "Authorization" auth))))
+                     (result (if extra
+                                 (mcpkit-proxy--forward-request
+                                  port body
+                                  (mcpkit-proxy--request-query headers)
+                                  extra)
+                               (mcpkit-proxy--forward-request
+                                port body
+                                (mcpkit-proxy--request-query headers))))
                      (status (car result))
                      (resp-body (cdr result)))
                 (mcpkit--log 'success target-id 0.0 nil)

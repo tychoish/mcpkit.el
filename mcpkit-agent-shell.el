@@ -66,25 +66,48 @@ startup window before services are up, initializes them synchronously."
                  (bound-and-true-p agent-shell--state))))
     (map-nested-elt state '(:agent-config :identifier))))
 
+(defvar-local mcpkit-agent-shell-role nil
+  "Optional MCPKit role symbol scoped to the current `agent-shell' buffer.")
+
+(defvar-local mcpkit-agent-shell-token nil
+  "Optional Bearer token sent for `mcpkit-agent-shell-role' authorization.")
+
+(defun mcpkit-agent-shell--query-suffix (&optional buffer)
+  "Return URL query suffix encoding catalog gating and optional role."
+  (let* ((catalog (if (memq (mcpkit-agent-shell--agent-identifier buffer)
+                            mcpkit-agent-shell-gated-agents)
+                      nil
+                    "catalog=full"))
+         (role (if (and buffer (buffer-live-p buffer))
+                   (buffer-local-value 'mcpkit-agent-shell-role buffer)
+                 mcpkit-agent-shell-role))
+         (role-param (when role
+                       (format "role=%s" (if (symbolp role) (symbol-name role) role))))
+         (parts (delq nil (list catalog role-param))))
+    (if parts
+        (concat "?" (string-join parts "&"))
+      "")))
+
 (defun mcpkit-agent-shell--catalog-suffix (&optional buffer)
   "Return URL query suffix for BUFFER's agent, or empty string when gated."
-  (if (memq (mcpkit-agent-shell--agent-identifier buffer)
-            mcpkit-agent-shell-gated-agents)
-      ""
-    "?catalog=full"))
+  (mcpkit-agent-shell--query-suffix buffer))
 
 (defun mcpkit-agent-shell--server-spec ()
   "Resolve the current MCPKit endpoint as an ACP server, or nil.
 Appends `?catalog=full' unless the buffer's agent `:identifier' is in
-`mcpkit-agent-shell-gated-agents'."
+`mcpkit-agent-shell-gated-agents', plus optional role and auth header."
   (when-let* ((port (mcpkit-agent-shell--port)))
     (let* ((instance (bound-and-true-p sprite-instance-id))
            (proxy (mcpkit-agent-shell--proxy-port port instance))
-           (suffix (mcpkit-agent-shell--catalog-suffix))
+           (suffix (mcpkit-agent-shell--query-suffix))
            (url (if proxy
                     (format "http://127.0.0.1:%d/sprite/%s/mcp%s" proxy instance suffix)
-                  (format "http://127.0.0.1:%d/mcp%s" port suffix))))
-      `((name . "emacs") (type . "http") (url . ,url) (headers . ())))))
+                  (format "http://127.0.0.1:%d/mcp%s" port suffix)))
+           (headers (when (and (stringp mcpkit-agent-shell-token)
+                               (not (string-empty-p mcpkit-agent-shell-token)))
+                      `(((name . "Authorization")
+                         (value . ,(format "Bearer %s" mcpkit-agent-shell-token)))))))
+      `((name . "emacs") (type . "http") (url . ,url) (headers . ,headers)))))
 
 (defvar mcpkit-agent-shell--resolver
   (lambda () (mcpkit-agent-shell--server-spec))

@@ -1324,9 +1324,120 @@ A nil `:properties' would encode as null; encode it as an empty object."
    ((eq mcpkit-search-mode 'auto) (> tool-count mcpkit-search-threshold))
    (t nil)))
 
+(defvar mcpkit-role-policies (make-hash-table :test #'eq)
+  "Map of role symbol to policy plist.
+Keys: `:allowed-services', `:allowed-tools', `:denied-tools', `:token'.")
+
+(defvar mcpkit--request-role nil
+  "Dynamically bound role symbol for the active MCP HTTP request, or nil.")
+
+(defvar mcpkit--request-token nil
+  "Dynamically bound bearer/query token for the active MCP HTTP request.")
+
+(cl-defun mcpkit-register-role-policy
+    (role &key allowed-services allowed-tools denied-tools token)
+  "Register an opt-in tool visibility and call policy for ROLE symbol.
+ALLOWED-SERVICES, ALLOWED-TOOLS, and DENIED-TOOLS restrict visible and
+callable tools when a request includes `role=ROLE'.  When TOKEN is set,
+requests for ROLE must supply a matching Bearer or query token."
+  (let ((sym (cond
+              ((symbolp role) role)
+              ((stringp role) (intern role))
+              (t (user-error "Role must be a symbol or string: %S" role)))))
+    (setf (map-elt mcpkit-role-policies sym)
+          (list :allowed-services allowed-services
+                :allowed-tools allowed-tools
+                :denied-tools denied-tools
+                :token token))
+    sym))
+
+(defun mcpkit-unregister-role-policy (role)
+  "Remove registered role policy for ROLE symbol or string."
+  (let ((sym (if (symbolp role) role (intern role))))
+    (map-delete mcpkit-role-policies sym)))
+
+(defun mcpkit--name-matches-p (entry target)
+  "Return non-nil when policy ENTRY matches TARGET name or symbol."
+  (let ((entry-str (if (symbolp entry) (symbol-name entry) entry))
+        (target-str (if (symbolp target) (symbol-name target) target)))
+    (and (stringp entry-str)
+         (stringp target-str)
+         (equal entry-str target-str))))
+
+(defun mcpkit-tool-allowed-for-role-p (tool-name service-name role)
+  "Return non-nil when TOOL-NAME on SERVICE-NAME is permitted for ROLE.
+When ROLE is nil, all tools are allowed.  Unknown ROLE symbols fail closed."
+  (if (null role)
+      t
+    (let* ((sym (if (symbolp role) role (intern role)))
+           (policy (map-elt mcpkit-role-policies sym)))
+      (when policy
+        (let* ((svc-str (and service-name
+                             (if (symbolp service-name)
+                                 (symbol-name service-name)
+                               service-name)))
+               (base (if (and svc-str
+                              (string-prefix-p (concat svc-str "__") tool-name))
+                         (substring tool-name (+ 2 (length svc-str)))
+                       tool-name))
+               (canon (if svc-str (format "%s__%s" svc-str base) base))
+               (denied (plist-get policy :denied-tools))
+               (allowed-tools (plist-get policy :allowed-tools))
+               (allowed-svcs (plist-get policy :allowed-services))
+               (gateway-p (member base '("search_tools" "invoke_tool")))
+               (matches-fn (lambda (item)
+                             (or (mcpkit--name-matches-p item base)
+                                 (mcpkit--name-matches-p item canon)))))
+          (and (not (seq-some matches-fn denied))
+               (or gateway-p
+                   (and (or (null allowed-tools)
+                            (seq-some matches-fn allowed-tools))
+                        (or (null allowed-svcs)
+                            (and svc-str
+                                 (seq-some (lambda (s)
+                                             (mcpkit--name-matches-p s svc-str))
+                                           allowed-svcs)))))))))))
+
+(defun mcpkit--request-role-from-headers (headers)
+  "Extract role symbol from web-server HEADERS query parameter, or nil."
+  (when-let* ((val (cdr (assoc "role" headers)))
+              ((and (stringp val) (not (string-empty-p val)))))
+    (intern val)))
+
+(defun mcpkit--request-token-from-headers (headers)
+  "Extract Bearer or query token string from web-server HEADERS, or nil."
+  (let ((auth (cdr (assoc :AUTHORIZATION headers)))
+        (query-tok (cdr (assoc "token" headers))))
+    (cond
+     ((and (stringp auth)
+           (string-match "\\`[Bb]earer[[:space:]]+\\(.+\\)\\'" auth))
+      (string-trim (match-string 1 auth)))
+     ((and (stringp query-tok) (not (string-empty-p query-tok)))
+      query-tok))))
+
+(defun mcpkit--role-auth-error (role token)
+  "Return error string if ROLE requires a token not matching TOKEN, else nil."
+  (when role
+    (let ((policy (map-elt mcpkit-role-policies role)))
+      (cond
+       ((null policy)
+        (format "Forbidden: unknown role `%s'" role))
+       ((when-let* ((expected (plist-get policy :token)))
+          (not (and (stringp token) (equal token expected))))
+        (format "Forbidden: invalid token for role `%s'" role))))))
+
 (defun mcpkit--handle-tools-list (id active-tools)
   "Handle MCP tools/list request for ID and ACTIVE-TOOLS."
-  (let* ((tools (mcpkit--normalize-tools active-tools))
+  (let* ((raw-tools (mcpkit--normalize-tools active-tools))
+         (tools (if mcpkit--request-role
+                    (seq-filter
+                     (lambda (tool)
+                       (mcpkit-tool-allowed-for-role-p
+                        (mcpkit-tool-name tool)
+                        (mcpkit-tool-service tool)
+                        mcpkit--request-role))
+                     raw-tools)
+                  raw-tools))
          (tool-count (length tools))
          (gated-p (mcpkit--search-gating-active-p tool-count))
          (effective-tools
@@ -1624,6 +1735,16 @@ Invoke DONE-CALLBACK with status, response-plist, tool-name, dur, msg."
       (let* ((dur (* (- (float-time) start) 1000.0))
              (msg (format "Tool not found: %s" tool-name))
              (resp (mcpkit--make-error-response id mcpkit-error-invalid-params msg)))
+        (funcall wrapped-done 'error resp tool-name dur msg)))
+     ((and mcpkit--request-role
+           (not (mcpkit-tool-allowed-for-role-p
+                 (mcpkit-tool-name tool)
+                 (mcpkit-tool-service tool)
+                 mcpkit--request-role)))
+      (let* ((dur (* (- (float-time) start) 1000.0))
+             (msg (format "Forbidden: tool %s not permitted for role %s"
+                          tool-name mcpkit--request-role))
+             (resp (mcpkit--make-error-response id -32003 msg)))
         (funcall wrapped-done 'error resp tool-name dur msg)))
      ((when-let* ((missing (mcpkit--missing-required-argument tool arguments)))
         (let* ((dur (* (- (float-time) start) 1000.0))
@@ -2141,12 +2262,27 @@ the complete catalog per endpoint URL.  Any other value is ignored."
              (mcpkit--current-session session)
              (mcpkit--invalid-session-header-p
               (and (stringp req-sid) (not (string-empty-p req-sid)) (null session)))
+             (mcpkit--request-role (mcpkit--request-role-from-headers headers))
+             (mcpkit--request-token (mcpkit--request-token-from-headers headers))
+             (role-err (mcpkit--role-auth-error mcpkit--request-role
+                                                mcpkit--request-token))
              (issued-cell (list nil))
              (mcpkit--issued-session-cell issued-cell)
              (mcpkit-search-mode (mcpkit--effective-search-mode headers))
              (responded nil)
              (kept-alive nil))
-        (mcpkit--handle-request-payload
+        (if role-err
+            (let ((json-str (mcpkit--serialize-response
+                             (mcpkit--make-error-response nil -32003 role-err))))
+              (when (and (processp proc) (process-live-p proc))
+                (ws-response-header
+                 proc 403
+                 '("Content-Type" . "application/json; charset=utf-8")
+                 '("Connection" . "close")
+                 (cons "Content-Length" (number-to-string (string-bytes json-str))))
+                (process-send-string proc json-str))
+              (mcpkit--log 'error nil 0.0 role-err body json-str))
+          (mcpkit--handle-request-payload
          body
          mcpkit--active-services
          (lambda (status response-payload tool-name duration-ms err-msg &optional req-payload resp-payload)
@@ -2185,9 +2321,9 @@ the complete catalog per endpoint URL.  Any other value is ignored."
              (setq responded t)
              (when kept-alive
                (mcpkit--finish-http-connection proc)))))
-        (unless responded
+        (when (and (not role-err) (not responded))
           (setq kept-alive t)
-          :keep-alive))))))
+          :keep-alive)))))))
 
 ;;;###autoload
 (cl-defun mcpkit-start-service (name-or-service &key (on-collision 'namespace) port)

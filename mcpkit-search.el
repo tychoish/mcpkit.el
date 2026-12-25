@@ -352,15 +352,25 @@ ACTIVE-SERVICES optionally provides service set
          (all-tools (if proxy-tools
                         (mcpkit-search--collate-tools local-tools proxy-tools)
                       local-tools))
-         ;; Filter by service if specified
-         (filtered-tools
+         ;; Filter by service and optional caller role
+         (svc-tools
           (if service
               (let ((target-svc (if (symbolp service) (symbol-name service) (format "%s" service))))
                 (seq-filter (lambda (tool)
                               (let ((svc-sym (mcpkit-tool-service tool)))
                                 (and svc-sym (string= (symbol-name svc-sym) target-svc))))
                             all-tools))
-            all-tools)))
+            all-tools))
+         (filtered-tools
+          (if (and (bound-and-true-p mcpkit--request-role)
+                   (fboundp 'mcpkit-tool-allowed-for-role-p))
+              (seq-filter (lambda (tool)
+                            (mcpkit-tool-allowed-for-role-p
+                             (mcpkit-tool-name tool)
+                             (mcpkit-tool-service tool)
+                             mcpkit--request-role))
+                          svc-tools)
+            svc-tools)))
     (if (or (null query) (string-empty-p (string-trim query)))
         (seq-take filtered-tools limit)
       ;; Build candidate strings and mapping
@@ -729,6 +739,15 @@ required parameters; otherwise return (or pass to DONE) the tool's content."
             (cond
              (missing
               (funcall finish (format "Invalid params: missing required parameter: %s" missing) nil))
+             ((and (bound-and-true-p mcpkit--request-role)
+                   (fboundp 'mcpkit-tool-allowed-for-role-p)
+                   (not (mcpkit-tool-allowed-for-role-p
+                         (mcpkit-tool-name tool)
+                         (mcpkit-tool-service tool)
+                         mcpkit--request-role)))
+              (funcall finish (format "Forbidden: tool %s not permitted for role %s"
+                                      name mcpkit--request-role)
+                       nil))
              (t
               (funcall finish nil (mcpkit-search--call-proxy-tool tool arguments)))))
         (error
